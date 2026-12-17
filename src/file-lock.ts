@@ -1,4 +1,5 @@
-import { mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { chmodSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 
 export function fileText(path: string): string | null {
@@ -9,9 +10,33 @@ export function fileText(path: string): string | null {
   }
 }
 
+/** Writes to a temporary file and renames atomically; preserves symlinks and mode when `mode` is omitted. */
+export function atomicWrite(link: string, text: string, mode?: number): void {
+  let path = link;
+  let perm = mode ?? 0o600;
+  if (mode === undefined) {
+    try {
+      path = realpathSync(link);
+      perm = statSync(path).mode & 0o777;
+    } catch {
+      mkdirSync(dirname(path), { recursive: true });
+    }
+  } else {
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  }
+  const temp = `${path}.toolstile-${process.pid}-${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temp, text, { mode: perm });
+    chmodSync(temp, perm);
+    renameSync(temp, path);
+  } finally {
+    rmSync(temp, { force: true });
+  }
+}
+
 /** Fail closed rather than steal a lock from a possibly live command. */
-export function withFileLock<T>(path: string, run: () => T): T {
-  mkdirSync(dirname(path), { recursive: true });
+export function withFileLock<T>(path: string, run: () => T, dirMode?: number): T {
+  mkdirSync(dirname(path), dirMode ? { recursive: true, mode: dirMode } : { recursive: true });
   let canonical: string;
   try { canonical = realpathSync(path); }
   catch { canonical = resolve(realpathSync(dirname(path)), path.split(/[\\/]/).pop()!); }

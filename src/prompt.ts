@@ -1,5 +1,4 @@
 import { emitKeypressEvents } from "node:readline";
-import type { ReadStream, WriteStream } from "node:tty";
 
 export interface Choice {
   label: string;
@@ -7,23 +6,19 @@ export interface Choice {
   checked: boolean;
 }
 
-/** Shortens text to `width` columns, keeping its end (the file name of a path). */
-function fitStart(text: string, width: number) {
-  return text.length <= width ? text : width < 2 ? "" : `…${text.slice(text.length - width + 1)}`;
-}
+export type PromptInput = NodeJS.ReadableStream & { isTTY?: boolean; isRaw?: boolean; setRawMode?: (mode: boolean) => void };
+export type PromptOutput = NodeJS.WritableStream & { isTTY?: boolean; columns?: number; rows?: number };
+
+const fitStart = (text: string, width: number) =>
+  text.length <= width ? text : width < 2 ? "" : `…${text.slice(text.length - width + 1)}`;
 const fitEnd = (text: string, width: number) =>
   text.length <= width ? text : `${text.slice(0, Math.max(0, width - 1))}…`;
 
-/**
- * Terminal checklist: arrows (or j/k) move, space toggles, a toggles all, enter saves.
- * Every line is fitted to the terminal width, and a list taller than the terminal scrolls: a
- * wrapped or scrolled-off line breaks the redraw, which would leave copies of the title behind.
- */
 export function checklist(
   title: string,
   choices: Choice[],
-  input: ReadStream,
-  output: WriteStream,
+  input: PromptInput,
+  output: PromptOutput,
   options: { single?: boolean } = {},
 ): Promise<boolean[] | null> {
   const state = choices.map((c) => c.checked);
@@ -33,9 +28,7 @@ export function checklist(
   const help = options.single ? "↑/↓ move · enter select · esc cancel" : "↑/↓ move · space toggle · a all · enter save · esc cancel";
   const render = () => {
     if (drawn) output.write(`\x1b[${drawn}A\x1b[0J`);
-    // A spare column for glyphs some terminals draw double-width.
     const width = Math.max(20, (output.columns || 80) - 2);
-    // Title, help and a spare row stay on screen; the list scrolls to keep the cursor visible.
     const room = Math.max(1, (output.rows || 24) - 3);
     if (cursor < top) top = cursor;
     if (cursor >= top + room) top = cursor - room + 1;
@@ -47,11 +40,9 @@ export function checklist(
       ...shown.map((c, j) => {
         const i = top + j;
         const mark = options.single ? (i === cursor ? "●" : "○") : state[i] ? "◉" : "○";
-        const pointer = i === cursor ? "›" : " ";
-        const text = fitEnd(`${pointer} ${mark} ${c.label}`, width);
-        const room = width - text.length - 2;
-        const hint = c.hint && room >= 8 ? `  \x1b[2m${fitStart(c.hint, room)}\x1b[22m` : "";
-        return `${text}${hint}`;
+        const text = fitEnd(`${i === cursor ? "›" : " "} ${mark} ${c.label}`, width);
+        const hintRoom = width - text.length - 2;
+        return `${text}${c.hint && hintRoom >= 8 ? `  \x1b[2m${fitStart(c.hint, hintRoom)}\x1b[22m` : ""}`;
       }),
       `\x1b[2m${fitEnd(help, width)}\x1b[22m`,
     ];
@@ -60,13 +51,13 @@ export function checklist(
   };
   return new Promise((resolve) => {
     emitKeypressEvents(input);
-    const raw = input.isRaw;
-    input.setRawMode(true);
+    const raw = input.isRaw ?? false;
+    input.setRawMode?.(true);
     input.resume();
     output.write("\x1b[?25l");
     const finish = (value: boolean[] | null) => {
       input.off("keypress", onKey);
-      input.setRawMode(raw);
+      input.setRawMode?.(raw);
       input.pause();
       output.write("\x1b[?25h");
       resolve(value);
