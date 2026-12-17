@@ -4,11 +4,12 @@ import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { createApi } from "./api.js";
 import { renderCard, shareText, shareUrl } from "./card.js";
+import { SEVERITY_ORDER } from "./checks.js";
 import { type Context, login, logout, proxy, setup, status, UserError, whoami } from "./commands.js";
 import { runFix } from "./fix.js";
-import { install, passthrough, ServerError, split, start, uninstall, upgrade, type ServerContext } from "./server.js";
 import { audit } from "./index.js";
 import { redact, renderJson, renderReport, style } from "./report.js";
+import { install, passthrough, ServerError, split, start, uninstall, upgrade, type ServerContext } from "./server.js";
 import type { Severity } from "./types.js";
 
 const HELP = `toolstile: audit your MCP configs and connect your agents to Toolstile
@@ -173,10 +174,8 @@ Options for install and upgrade
   --from <file>        Install a toolstile-server you built or downloaded yourself
 `;
 
-function version(): string {
-  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
-  return pkg.version;
-}
+const version = () => (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
+const useColor = (stream: { isTTY?: boolean }) => stream.isTTY === true && !process.env.NO_COLOR;
 
 interface Args {
   fix: boolean;
@@ -191,64 +190,39 @@ interface Args {
 
 function parseArgs(argv: string[]): Args | "help" | "version" {
   const args: Args = { fix: false, yes: false, dryRun: false, json: false, redact: false, card: null, project: process.cwd(), failOn: null };
-  const rest = [...argv];
-  if (rest[0] === "audit") rest.shift();
+  const rest = argv[0] === "audit" ? argv.slice(1) : argv;
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i]!;
-    const [flag, inline] = a.startsWith("--") && a.includes("=") ? [a.slice(0, a.indexOf("=")), a.slice(a.indexOf("=") + 1)] : [a, undefined];
+    const eq = a.startsWith("--") ? a.indexOf("=") : -1;
+    const [flag, inline] = eq === -1 ? [a, undefined] : [a.slice(0, eq), a.slice(eq + 1)];
     const value = () => {
       const v = inline ?? rest[++i];
       if (v === undefined || v.startsWith("-")) throw new Error(`${flag} needs a value`);
       return v;
     };
     switch (flag) {
-      case "-h":
-      case "--help":
-      case "help":
-        return "help";
-      case "-v":
-      case "--version":
-        return "version";
-      case "--fix":
-        args.fix = true;
-        break;
-      case "--yes":
-      case "-y":
-        args.yes = true;
-        break;
-      case "--dry-run":
-        args.dryRun = true;
-        break;
-      case "--json":
-        args.json = true;
-        break;
-      case "--redact":
-        args.redact = true;
-        break;
+      case "-h": case "--help": case "help": return "help";
+      case "-v": case "--version": return "version";
+      case "--fix": args.fix = true; break;
+      case "--yes": case "-y": args.yes = true; break;
+      case "--dry-run": args.dryRun = true; break;
+      case "--json": args.json = true; break;
+      case "--redact": args.redact = true; break;
+      case "--no-project": args.project = null; break;
+      case "--project": args.project = resolve(value()); break;
       case "--card": {
         const next = inline ?? rest[i + 1];
-        if (next !== undefined && !next.startsWith("-")) {
-          args.card = next;
-          if (inline === undefined) i++;
-        } else {
-          args.card = "toolstile-audit.png";
-        }
+        if (next !== undefined && !next.startsWith("-")) { args.card = next; if (inline === undefined) i++; }
+        else args.card = "toolstile-audit.png";
         break;
       }
-      case "--project":
-        args.project = resolve(value());
-        break;
-      case "--no-project":
-        args.project = null;
-        break;
       case "--fail-on": {
         const v = value();
         if (v !== "high" && v !== "medium" && v !== "low") throw new Error("--fail-on must be high, medium or low");
         args.failOn = v;
         break;
       }
-      default:
-        throw new Error(`Unknown option: ${a}`);
+      default: throw new Error(`Unknown option: ${a}`);
     }
   }
   if ((args.yes || args.dryRun) && !args.fix) throw new Error(`${args.yes ? "--yes" : "--dry-run"} only works with --fix`);
@@ -258,31 +232,25 @@ function parseArgs(argv: string[]): Args | "help" | "version" {
 }
 
 async function writeCard(path: string, svg: string): Promise<string> {
-  if (path.toLowerCase().endsWith(".svg")) {
-    writeFileSync(path, svg);
-    return path;
-  }
+  if (path.toLowerCase().endsWith(".svg")) { writeFileSync(path, svg); return path; }
   try {
     const { Resvg } = await import("@resvg/resvg-js");
-    const png = new Resvg(svg, { font: { loadSystemFonts: true, defaultFontFamily: "Helvetica" } }).render().asPng();
-    writeFileSync(path, png);
+    writeFileSync(path, new Resvg(svg, { font: { loadSystemFonts: true, defaultFontFamily: "Helvetica" } }).render().asPng());
     return path;
   } catch {
-    // The optional PNG renderer is unavailable on this platform; fall back to SVG.
     const fallback = path.replace(/\.[^./\\]+$/, "") + ".svg";
     writeFileSync(fallback, svg);
     return fallback;
   }
 }
 
-const RANK: Record<Severity, number> = { high: 3, medium: 2, low: 1, info: 0 };
+type Flags = Record<string, string | true>;
 
-/** `--name value`, `--name=value` and boolean `--name` flags for the auth and mcp commands. */
-function parseFlags(argv: string[], valued: string[], booleans: string[]) {
-  const flags: Record<string, string | true> = {};
+function parseFlags(argv: string[], valued: string[], booleans: string[]): Flags | "help" {
+  const flags: Flags = {};
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
-    if (a === "-h" || a === "--help") return "help" as const;
+    if (a === "-h" || a === "--help") return "help";
     const eq = a.indexOf("=");
     const name = a.startsWith("--") ? (eq === -1 ? a.slice(2) : a.slice(2, eq)) : "";
     if (valued.includes(name)) {
@@ -295,65 +263,40 @@ function parseFlags(argv: string[], valued: string[], booleans: string[]) {
   return flags;
 }
 
+const str = (flags: Flags, name: string) => (typeof flags[name] === "string" ? (flags[name] as string) : undefined);
+
+const ACTIONS: Record<string, { group: "auth" | "mcp"; valued: string[]; booleans: string[]; run: (ctx: Context, f: Flags) => Promise<number> | number }> = {
+  login: { group: "auth", valued: ["server"], booleans: ["local", "no-browser"], run: (ctx, f) => login(ctx, { server: str(f, "server"), local: f.local === true, browser: !f["no-browser"] }) },
+  logout: { group: "auth", valued: ["server"], booleans: ["local", "all"], run: (ctx, f) => logout(ctx, { server: str(f, "server"), local: f.local === true, all: f.all === true }) },
+  status: { group: "auth", valued: [], booleans: ["json"], run: (ctx, f) => status(ctx, { json: f.json === true }) },
+  whoami: { group: "auth", valued: ["server"], booleans: ["local", "json"], run: (ctx, f) => whoami(ctx, { server: str(f, "server"), local: f.local === true, json: f.json === true }) },
+  setup: {
+    group: "mcp",
+    valued: ["enable", "disable", "workspace", "device-name", "server"],
+    booleans: ["no-browser", "local", "switch"],
+    run: (ctx, f) => setup(ctx, {
+      enable: str(f, "enable"), disable: str(f, "disable"), workspace: str(f, "workspace"), deviceName: str(f, "device-name"),
+      server: str(f, "server"), local: f.local === true, browser: !f["no-browser"], switch: f.switch === true,
+    }),
+  },
+  proxy: { group: "mcp", valued: ["agent"], booleans: [], run: (ctx, f) => proxy(ctx, str(f, "agent")) },
+};
+
 async function command(argv: string[]): Promise<number> {
   const [group, action, ...rest] = argv;
   const help = group === "auth" ? AUTH_HELP : MCP_HELP;
-  const actions = group === "auth" ? ["login", "logout", "status", "whoami"] : ["setup", "proxy"];
-  if (!action || action === "-h" || action === "--help" || action === "help") {
-    process.stdout.write(help);
-    return action ? 0 : 2;
-  }
-  if (!actions.includes(action)) {
-    process.stderr.write(`Unknown command: toolstile ${group} ${action}\n\n${help}`);
-    return 2;
-  }
-  const color = process.stdout.isTTY === true && !process.env.NO_COLOR;
+  if (!action || action === "-h" || action === "--help" || action === "help") { process.stdout.write(help); return action ? 0 : 2; }
+  const spec = ACTIONS[action];
+  if (!spec || spec.group !== group) { process.stderr.write(`Unknown command: toolstile ${group} ${action}\n\n${help}`); return 2; }
   const ctx: Context = {
-    home: homedir(),
-    platform: process.platform,
-    env: process.env,
-    version: version(),
-    api: (server) => createApi(server),
-    stdin: process.stdin,
-    stdout: process.stdout,
-    stderr: process.stderr,
-    // The proxy's stdout carries MCP messages, so nothing else may be printed there.
-    style: style(action !== "proxy" && color),
+    home: homedir(), platform: process.platform, env: process.env, version: version(),
+    api: (server) => createApi(server), stdin: process.stdin, stdout: process.stdout, stderr: process.stderr,
+    style: style(action !== "proxy" && useColor(process.stdout)),
   };
   try {
-    const flags =
-      action === "login"
-        ? parseFlags(rest, ["server"], ["local", "no-browser"])
-        : action === "logout"
-          ? parseFlags(rest, ["server"], ["local", "all"])
-          : action === "status"
-            ? parseFlags(rest, [], ["json"])
-            : action === "whoami"
-              ? parseFlags(rest, ["server"], ["local", "json"])
-              : action === "setup"
-                ? parseFlags(rest, ["enable", "disable", "workspace", "device-name", "server"], ["no-browser", "local", "switch"])
-                : parseFlags(rest, ["agent"], []);
-    if (flags === "help") {
-      process.stdout.write(help);
-      return 0;
-    }
-    const value = (name: string) => (typeof flags[name] === "string" ? (flags[name] as string) : undefined);
-    const target = { server: value("server"), local: flags.local === true };
-    if (action === "login") return await login(ctx, { ...target, browser: !flags["no-browser"] });
-    if (action === "logout") return await logout(ctx, { ...target, all: flags.all === true });
-    if (action === "status") return status(ctx, { json: flags.json === true });
-    if (action === "whoami") return whoami(ctx, { ...target, json: flags.json === true });
-    if (action === "setup")
-      return await setup(ctx, {
-        enable: value("enable"),
-        disable: value("disable"),
-        workspace: value("workspace"),
-        deviceName: value("device-name"),
-        ...target,
-        browser: !flags["no-browser"],
-        switch: flags.switch === true,
-      });
-    return await proxy(ctx, value("agent"));
+    const flags = parseFlags(rest, spec.valued, spec.booleans);
+    if (flags === "help") { process.stdout.write(help); return 0; }
+    return await spec.run(ctx, flags);
   } catch (error) {
     if (error instanceof UserError || (error as Error).name === "ApiError") {
       process.stderr.write(`toolstile: ${(error as Error).message}\n`);
@@ -365,25 +308,14 @@ async function command(argv: string[]): Promise<number> {
 
 async function server(argv: string[]): Promise<number> {
   const [action, ...rest] = argv;
-  if (!action || action === "-h" || action === "--help" || action === "help") {
+  if (!action || action === "-h" || action === "--help" || action === "help") { process.stdout.write(SERVER_HELP); return action ? 0 : 2; }
+  if ((rest.includes("-h") || rest.includes("--help")) && ["start", "install", "upgrade", "uninstall"].includes(action)) {
     process.stdout.write(SERVER_HELP);
-    return action ? 0 : 2;
-  }
-  if (rest.includes("-h") || rest.includes("--help")) {
-    if (["start", "install", "upgrade", "uninstall"].includes(action)) {
-      process.stdout.write(SERVER_HELP);
-      return 0;
-    }
+    return 0;
   }
   const ctx: ServerContext = {
-    home: homedir(),
-    env: process.env,
-    platform: process.platform,
-    arch: process.arch,
-    fetch: (...args) => fetch(...args),
-    stdout: process.stdout,
-    stderr: process.stderr,
-    style: style(process.stderr.isTTY === true && !process.env.NO_COLOR),
+    home: homedir(), env: process.env, platform: process.platform, arch: process.arch,
+    fetch: (...args) => fetch(...args), stdout: process.stdout, stderr: process.stderr, style: style(useColor(process.stderr)),
   };
   try {
     if (action === "start") return await start(ctx, rest);
@@ -397,10 +329,7 @@ async function server(argv: string[]): Promise<number> {
     if (action === "uninstall") return uninstall(ctx);
     return await passthrough(ctx, argv);
   } catch (error) {
-    if (error instanceof ServerError) {
-      process.stderr.write(`toolstile: ${error.message}\n`);
-      return 1;
-    }
+    if (error instanceof ServerError) { process.stderr.write(`toolstile: ${error.message}\n`); return 1; }
     throw error;
   }
 }
@@ -412,57 +341,32 @@ async function main(): Promise<number> {
   if (argv[0] === "server") return server(argv.slice(1));
   const help = argv[0] === "audit" ? AUDIT_HELP : HELP;
   let args: ReturnType<typeof parseArgs>;
-  try {
-    args = parseArgs(argv);
-  } catch (error) {
-    process.stderr.write(`${(error as Error).message}\n\n${help}`);
-    return 2;
-  }
-  if (args === "help") {
-    process.stdout.write(help);
-    return 0;
-  }
-  if (args === "version") {
-    process.stdout.write(`${version()}\n`);
-    return 0;
-  }
+  try { args = parseArgs(argv); }
+  catch (error) { process.stderr.write(`${(error as Error).message}\n\n${help}`); return 2; }
+  if (args === "help") { process.stdout.write(help); return 0; }
+  if (args === "version") { process.stdout.write(`${version()}\n`); return 0; }
 
   const home = homedir();
   if (args.fix) {
     return runFix({
-      home,
-      cwd: args.project,
-      platform: process.platform,
-      env: process.env,
-      stdin: process.stdin,
-      stdout: process.stdout,
-      style: style(process.stdout.isTTY === true && !process.env.NO_COLOR),
-      yes: args.yes,
-      dryRun: args.dryRun,
+      home, cwd: args.project, platform: process.platform, env: process.env,
+      stdin: process.stdin, stdout: process.stdout, style: style(useColor(process.stdout)), yes: args.yes, dryRun: args.dryRun,
     });
   }
   const raw = audit({ home, cwd: args.project });
   const result = args.redact ? redact(raw, home, args.project) : raw;
-  const color = !args.json && process.stdout.isTTY === true && !process.env.NO_COLOR;
-  const s = style(color);
+  const s = style(!args.json && useColor(process.stdout));
 
-  if (args.json) process.stdout.write(renderJson(result));
-  else process.stdout.write(renderReport(result, home, s, args.redact, process.stdout.columns || 80));
+  process.stdout.write(args.json ? renderJson(result) : renderReport(result, home, s, args.redact, process.stdout.columns || 80));
 
   if (args.card) {
-    if (result.grade === null) {
-      process.stderr.write("No MCP servers found, so there is no grade to put on a card.\n");
-    } else {
+    if (result.grade === null) process.stderr.write("No MCP servers found, so there is no grade to put on a card.\n");
+    else {
       const written = await writeCard(resolve(args.card), renderCard(result));
-      const out = args.json ? process.stderr : process.stdout;
-      out.write(`Card written to ${written}\n\n${shareText(result)}\n\nPost it: ${shareUrl(result)}\n`);
+      (args.json ? process.stderr : process.stdout).write(`Card written to ${written}\n\n${shareText(result)}\n\nPost it: ${shareUrl(result)}\n`);
     }
   }
-
-  if (args.failOn) {
-    const threshold = RANK[args.failOn];
-    if (result.findings.some((f) => RANK[f.severity] >= threshold)) return 1;
-  }
+  if (args.failOn && result.findings.some((f) => SEVERITY_ORDER[f.severity] <= SEVERITY_ORDER[args.failOn!])) return 1;
   return 0;
 }
 

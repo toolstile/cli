@@ -1,6 +1,4 @@
-/**
- * Secret detection. Values are only classified here; callers never print them.
- */
+/** Secret detection. Values are only classified here; callers never print them. */
 
 const PATTERNS: [RegExp, string][] = [
   [/\bgithub_pat_[A-Za-z0-9_]{40,}/, "GitHub token"],
@@ -32,45 +30,31 @@ const PATTERNS: [RegExp, string][] = [
 
 const SECRET_KEY =
   /(token|secret|passw(or)?d|passwd|api[_-]?key|apikey|access[_-]?key|private[_-]?key|client[_-]?secret|credential|auth|bearer|session|cookie|\bpat\b|_pat$|^pat_|(^|[_-])key$)/i;
-
-/** Key suffixes that name configuration about a secret, or a public half, rather than the secret itself. */
-const NOT_SECRET_KEY = /(url|uri|endpoint|host|port|path|file|dir|type|mode|enabled|header|name|user(name)?|id|region|scope|scopes|method|env_var|_var|public[_-]?key)$/i;
-
+const NOT_SECRET_KEY =
+  /(url|uri|endpoint|host|port|path|file|dir|type|mode|enabled|header|name|user(name)?|id|region|scope|scopes|method|env_var|_var|public[_-]?key)$/i;
 const PLACEHOLDER =
   /^(<.*>|\{.*\}|\[.*\]|x{4,}|\*{3,}|\.{3,}|your[-_ ].*|change[-_ ]?me|todo|placeholder|example|redacted|none|null|undefined|true|false|test|secret|token)$/i;
+const URL_SECRET_PARAM = /^(token|access_token|api[_-]?key|apikey|key|secret|auth|password|pat|sig|signature)$/i;
 
-/** True for `${VAR}`, `${env:VAR}`, `$VAR`, `%VAR%` and `{env:VAR}` references. */
-export function isReference(value: string): boolean {
-  const v = value.trim();
-  return /^(Bearer\s+|Basic\s+|token\s+)?(\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%|\{env:[^}]+\})$/.test(v);
-}
+export const isReference = (value: string) =>
+  /^(Bearer\s+|Basic\s+|token\s+)?(\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%|\{env:[^}]+\})$/.test(value.trim());
 
-/** Returns a label for a known secret format in `value`, or null. */
 export function matchPattern(value: string): string | null {
   for (const [re, label] of PATTERNS) if (re.test(value)) return label;
   return null;
 }
 
-/**
- * Classifies a literal value stored under `key`. Returns a label such as "GitHub token"
- * when it looks like a credential written into the file, or null.
- */
 export function classify(key: string, value: string): string | null {
   const v = value.trim();
   if (!v || isReference(v)) return null;
   const known = matchPattern(v);
   if (known) return known;
-  if (/^authorization$/i.test(key) || /^(Bearer|Basic|token)\s+\S{8,}$/i.test(v)) {
-    return isReference(v) ? null : "authorization header";
-  }
+  if (/^authorization$/i.test(key) || /^(Bearer|Basic|token)\s+\S{8,}$/i.test(v)) return "authorization header";
   if (!SECRET_KEY.test(key) || NOT_SECRET_KEY.test(key)) return null;
   if (v.length < 8 || PLACEHOLDER.test(v) || /\s/.test(v) || /^https?:\/\//i.test(v)) return null;
   if (/^\d+$/.test(v) || /^(\/|~\/|\.\/|[A-Za-z]:\\)/.test(v)) return null;
   return "credential";
 }
-
-/** URL query parameters that carry credentials. */
-const URL_SECRET_PARAM = /^(token|access_token|api[_-]?key|apikey|key|secret|auth|password|pat|sig|signature)$/i;
 
 export function urlSecret(url: string): string | null {
   const known = matchPattern(url);
@@ -78,43 +62,27 @@ export function urlSecret(url: string): string | null {
   try {
     const parsed = new URL(url);
     if (parsed.password) return "password in URL";
-    for (const [k, v] of parsed.searchParams) {
+    for (const [k, v] of parsed.searchParams)
       if (URL_SECRET_PARAM.test(k) && v.length >= 8 && !isReference(v)) return "credential in URL query";
-    }
   } catch {
     return null;
   }
   return null;
 }
 
-/** Finds credentials passed as command-line arguments, e.g. `--api-key VALUE` or `--token=VALUE`. */
 export function argSecrets(args: string[]): { index: number; label: string }[] {
   const out: { index: number; label: string }[] = [];
   args.forEach((arg, i) => {
-    const eq = /^--?([A-Za-z0-9_-]+)=(.+)$/.exec(arg);
+    const eq = /^(?:--?([A-Za-z0-9_-]+)|([A-Za-z_][A-Za-z0-9_]*))=(.+)$/.exec(arg);
     if (eq) {
-      const label = classify(eq[1]!, eq[2]!);
-      if (label) out.push({ index: i, label });
-      return;
-    }
-    // `docker run -e KEY=VALUE` and similar.
-    const assign = /^([A-Za-z_][A-Za-z0-9_]*)=(.+)$/.exec(arg);
-    if (assign) {
-      const label = classify(assign[1]!, assign[2]!);
+      const label = classify((eq[1] ?? eq[2])!, eq[3]!);
       if (label) out.push({ index: i, label });
       return;
     }
     const prev = args[i - 1];
     const flag = prev && /^--?([A-Za-z0-9_-]+)$/.exec(prev);
-    if (flag) {
-      const label = classify(flag[1]!, arg);
-      if (label) {
-        out.push({ index: i, label });
-        return;
-      }
-    }
-    const known = matchPattern(arg);
-    if (known) out.push({ index: i, label: known });
+    const label = (flag && classify(flag[1]!, arg)) || matchPattern(arg);
+    if (label) out.push({ index: i, label });
   });
   return out;
 }

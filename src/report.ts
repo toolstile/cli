@@ -10,11 +10,7 @@ export interface Style {
 
 export function style(color: boolean): Style {
   const wrap = (open: number, close: number) => (s: string) => (color ? `\x1b[${open}m${s}\x1b[${close}m` : s);
-  const red = wrap(31, 39);
-  const yellow = wrap(33, 39);
-  const blue = wrap(34, 39);
-  const green = wrap(32, 39);
-  const dim = wrap(2, 22);
+  const [red, yellow, blue, green, dim] = [wrap(31, 39), wrap(33, 39), wrap(34, 39), wrap(32, 39), wrap(2, 22)];
   return {
     bold: wrap(1, 22),
     dim,
@@ -26,28 +22,22 @@ export function style(color: boolean): Style {
 export const tildify = (path: string, home: string) =>
   home && (path === home || path.startsWith(home + "/") || path.startsWith(home + "\\")) ? "~" + path.slice(home.length) : path;
 
-const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+export const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
 export function counts(findings: Finding[]) {
-  return {
-    high: findings.filter((f) => f.severity === "high").length,
-    medium: findings.filter((f) => f.severity === "medium").length,
-    low: findings.filter((f) => f.severity === "low").length,
-    info: findings.filter((f) => f.severity === "info").length,
-    secrets: findings.filter((f) => f.rule === "plaintext-secret").reduce((n, f) => n + f.locations.length, 0),
-  };
+  const c = { high: 0, medium: 0, low: 0, info: 0, secrets: 0 };
+  for (const f of findings) {
+    c[f.severity]++;
+    if (f.rule === "plaintext-secret") c.secrets += f.locations.length;
+  }
+  return c;
 }
 
-/**
- * Returns a copy safe to post publicly: the home folder becomes `~`, the scanned project folder
- * becomes `<project>`, and project paths inside pointers (Claude Code's `projects["/path"]`) are hidden.
- */
 export function redact(r: AuditResult, home: string, project: string | null): AuditResult {
   const scrub = (text: string) => {
     let out = text.replace(/projects\["(?:[^"\\]|\\.)*"\]/g, 'projects["…"]');
     if (project) out = out.split(project).join("<project>");
-    if (home) out = out.split(home).join("~");
-    return out;
+    return home ? out.split(home).join("~") : out;
   };
   return {
     ...r,
@@ -65,7 +55,6 @@ export function redact(r: AuditResult, home: string, project: string | null): Au
   };
 }
 
-/** How each kind of finding is explained once, above the places it was found. */
 const GROUPS: Record<string, { heading: string; why: string; fix: string }> = {
   "plaintext-secret": {
     heading: "Plaintext secrets",
@@ -109,7 +98,6 @@ const GROUPS: Record<string, { heading: string; why: string; fix: string }> = {
   },
 };
 
-/** Greedy word wrap; every line after the first starts with `indent`. Long words are kept whole. */
 export function wrap(text: string, width: number, indent = ""): string {
   const lines: string[] = [];
   let line = "";
@@ -127,11 +115,9 @@ export function wrap(text: string, width: number, indent = ""): string {
 const SEVERITIES: Severity[] = ["high", "medium", "low"];
 
 export function renderReport(r: AuditResult, home: string, s: Style, redacted = false, columns = 80): string {
-  // Wide terminals still get short lines: they are easier to read.
   const width = Math.max(40, Math.min(columns, 100) - 1);
   const para = (text: string, indent = "  ") => indent + wrap(text, width - indent.length, indent);
-  const lines: string[] = [];
-  lines.push("", `${s.bold("toolstile audit")} ${s.dim("· local MCP config check · nothing leaves this machine")}`, "");
+  const lines = ["", `${s.bold("toolstile audit")} ${s.dim("· local MCP config check · nothing leaves this machine")}`, ""];
 
   if (r.files.length === 0 && r.unreadable.length === 0) {
     lines.push(
@@ -144,40 +130,28 @@ export function renderReport(r: AuditResult, home: string, s: Style, redacted = 
 
   if (r.grade !== null) {
     const c = counts(r.findings);
-    const parts = [
-      c.high && s.sev("high", `${c.high} high`),
-      c.medium && s.sev("medium", `${c.medium} medium`),
-      c.low && s.sev("low", `${c.low} low`),
-    ].filter(Boolean);
-    const summary = parts.length ? parts.join(s.dim(" · ")) : "no issues found";
-    lines.push(`  ${s.bold(s.grade(r.grade, `Grade ${r.grade}`))}  ${s.dim(`${r.score}/100`)}   ${summary}`);
+    const parts = SEVERITIES.map((sev) => c[sev] && s.sev(sev, `${c[sev]} ${sev}`)).filter(Boolean);
+    lines.push(`  ${s.bold(s.grade(r.grade, `Grade ${r.grade}`))}  ${s.dim(`${r.score}/100`)}   ${parts.length ? parts.join(s.dim(" · ")) : "no issues found"}`);
   }
-  const clientList = r.clients.map((c) => CLIENT_NAMES[c]).join(", ");
-  lines.push(s.dim(para(`${plural(r.servers, "MCP server")} in ${plural(r.files.length, "file")} from ${clientList}`)));
-  for (const u of r.unreadable) {
-    lines.push(s.dim(para(`Skipped ${tildify(u.path, home)} (${CLIENT_NAMES[u.client]}): ${u.error}.`)));
-  }
+  lines.push(s.dim(para(`${plural(r.servers, "MCP server")} in ${plural(r.files.length, "file")} from ${r.clients.map((c) => CLIENT_NAMES[c]).join(", ")}`)));
+  for (const u of r.unreadable) lines.push(s.dim(para(`Skipped ${tildify(u.path, home)} (${CLIENT_NAMES[u.client]}): ${u.error}.`)));
   lines.push("");
 
-  // One block per kind of problem: what it is and how to fix it once, then each place it was found.
   for (const severity of SEVERITIES) {
     const byRule = new Map<string, Finding[]>();
     for (const f of r.findings) if (f.severity === severity) byRule.set(f.rule, [...(byRule.get(f.rule) ?? []), f]);
     for (const [rule, list] of byRule) {
       const group = GROUPS[rule];
-      const tag = s.sev(severity, severity.toUpperCase());
-      lines.push(`${tag}  ${s.bold(group?.heading ?? list[0]!.title)} ${s.dim(`(${list.length})`)}`);
+      lines.push(`${s.sev(severity, severity.toUpperCase())}  ${s.bold(group?.heading ?? list[0]!.title)} ${s.dim(`(${list.length})`)}`);
       lines.push(para(group?.why ?? list[0]!.detail), "");
       for (const f of list) {
-        const note = f.note ? `  ${s.dim(f.note)}` : "";
-        lines.push(`  ${s.sev(severity, "•")} ${tildify(f.subject, home)}${note}`);
-        const shown = f.locations.filter((l) => l.file !== f.subject).slice(0, 4);
-        for (const l of shown) {
+        lines.push(`  ${s.sev(severity, "•")} ${tildify(f.subject, home)}${f.note ? `  ${s.dim(f.note)}` : ""}`);
+        const locs = f.locations.filter((l) => l.file !== f.subject);
+        for (const l of locs.slice(0, 4)) {
           const where = `${tildify(l.file, home)}  ${l.pointer}`;
           lines.push(s.dim(where.length <= width - 4 ? `    ${where}` : para(where, "    ")));
         }
-        const hidden = f.locations.filter((l) => l.file !== f.subject).length - shown.length;
-        if (hidden > 0) lines.push(s.dim(`    … and ${hidden} more`));
+        if (locs.length > 4) lines.push(s.dim(`    … and ${locs.length - 4} more`));
       }
       lines.push("", `  ${s.bold("Fix")} ${wrap(group?.fix ?? list[0]!.fix, width - 6, "      ")}`, "");
     }
@@ -192,14 +166,15 @@ export function renderReport(r: AuditResult, home: string, s: Style, redacted = 
 
   if (r.findings.some((f) => f.severity !== "info"))
     lines.push(`${s.bold("Fix them:")} npx toolstile audit --fix ${s.dim("(shows every change; you pick which to apply)")}`, "");
-  lines.push(s.dim("Secret values are never printed."));
-  if (!redacted) lines.push(s.dim(wrap("Posting this? Run with --redact to hide your paths, or --card for an image with only the grade.", width)));
-  else lines.push(s.dim("Share an image with only the grade: npx toolstile audit --card"));
-  lines.push(s.dim(wrap("Keep credentials off your machines and control each agent's tools: https://www.toolstile.com/?ref=cli", width)), "");
+  lines.push(
+    s.dim("Secret values are never printed."),
+    redacted
+      ? s.dim("Share an image with only the grade: npx toolstile audit --card")
+      : s.dim(wrap("Posting this? Run with --redact to hide your paths, or --card for an image with only the grade.", width)),
+    s.dim(wrap("Keep credentials off your machines and control each agent's tools: https://www.toolstile.com/?ref=cli", width)),
+    "",
+  );
   return lines.join("\n");
 }
 
-/** JSON output for scripts. Paths are included unless redacted; secret values never are. */
-export function renderJson(r: AuditResult): string {
-  return JSON.stringify(r, null, 2) + "\n";
-}
+export const renderJson = (r: AuditResult) => JSON.stringify(r, null, 2) + "\n";
