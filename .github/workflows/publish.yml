@@ -1,11 +1,19 @@
 # Publishes `toolstile` to npm with trusted publishing (OIDC).
 # No npm token is stored in this repository; npm verifies this workflow instead.
-# Release: bump "version" in package.json, commit, then push a matching tag (v1.2.3).
+# Every push to main publishes <version>-edge.<short sha> under the npm `edge` tag
+# (npx toolstile@edge). Release: bump "version" in package.json, merge, then push a
+# matching tag (v1.2.3), which publishes under `latest`.
 name: Publish
 
 on:
   push:
+    branches: [main]
     tags: ["v*"]
+
+# One edge publish at a time; a newer main push replaces a queued one.
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -24,6 +32,7 @@ jobs:
           fetch-depth: 0
 
       - name: Check the tagged commit is on main
+        if: github.ref_type == 'tag'
         run: |
           if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
             echo "Tag $GITHUB_REF_NAME points at $GITHUB_SHA, which is not on main" >&2
@@ -41,6 +50,7 @@ jobs:
           run-install: false
 
       - name: Check the tag matches package.json
+        if: github.ref_type == 'tag'
         run: |
           version="$(node -p 'require("./package.json").version')"
           if [ "$GITHUB_REF_NAME" != "v$version" ]; then
@@ -53,7 +63,15 @@ jobs:
       # The test script builds dist first, then runs the unit and CLI tests against it.
       - run: vp run test
 
+      - name: Publish toolstile@edge
+        if: github.ref_type == 'branch'
+        run: |
+          version="$(node -p 'require("./package.json").version')-edge.${GITHUB_SHA::7}"
+          npm version "$version" --no-git-tag-version --allow-same-version
+          npm publish --access public --ignore-scripts --tag edge
+
       - name: Publish toolstile
+        if: github.ref_type == 'tag'
         run: |
           version="$(node -p 'require("./package.json").version')"
           if npm view "toolstile@$version" version >/dev/null 2>&1; then

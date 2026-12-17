@@ -13,6 +13,7 @@ import {
   install,
   isLoopbackOrigin,
   shellQuote,
+  split,
   type ServerContext,
   ServerError,
   serverHome,
@@ -116,6 +117,14 @@ describe.skipIf(process.platform === "win32")("toolstile server", () => {
       }) as typeof fetch;
     expect(await install(context({}, { fetch: fetchVia("https://storage.test") }).ctx)).toBe("1.0.0");
     await expect(install(context({}, { fetch: fetchVia("http://storage.test") }).ctx)).rejects.toThrow(/not HTTPS/);
+  });
+
+  it("reads --edge as --release edge, and refuses both together", () => {
+    expect(split(["--edge"], ["--release", "--from"]).own).toEqual({ "--release": "edge" });
+    expect(split(["--edge"], ["--release"]).forward).toEqual(["--release", "edge"]);
+    expect(split(["--edge"], ["--from"]).rest).toEqual(["--edge"]);
+    expect(() => split(["--edge", "--release", "v0.2.0"], ["--release"])).toThrow(/either --edge or --release/);
+    expect(() => split(["--release=v0.2.0", "--edge"], ["--release"])).toThrow(/either --edge or --release/);
   });
 
   it("explains a missing release and an unsupported platform", async () => {

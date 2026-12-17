@@ -241,7 +241,13 @@ export function split(args: string[], names: string[]) {
     const a = args[i]!;
     const eq = a.indexOf("=");
     const name = eq === -1 ? a : a.slice(0, eq);
-    if (names.includes(name)) {
+    // --edge is shorthand for --release edge, the build of the newest main.
+    if (a === "--edge" && names.includes("--release")) {
+      if (own["--release"]) throw new ServerError("Use either --edge or --release, not both");
+      own["--release"] = "edge";
+      forward.push("--release", "edge");
+    } else if (names.includes(name)) {
+      if (name === "--release" && own["--release"]) throw new ServerError("Use either --edge or --release, not both");
       const value = eq === -1 ? args[++i] : a.slice(eq + 1);
       if (!value || value.startsWith("-")) throw new ServerError(`${name} needs a value`);
       own[name] = value;
