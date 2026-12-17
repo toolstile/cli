@@ -142,8 +142,8 @@ const SERVER_HELP = `toolstile server: run your own Toolstile on this machine
 
 Usage
   npx toolstile server start [--email <you@example.com>] [options]
-  npx toolstile server install [--release <tag>] [--from <file>]
-  npx toolstile server upgrade [--release <tag>] [--from <file>]
+  npx toolstile server install [--edge | --release <tag>] [--from <file>]
+  npx toolstile server upgrade [--edge | --release <tag>] [--from <file>]
   npx toolstile server uninstall
   npx toolstile server <bootstrap|operator|backup|restore|init|version> ...
 
@@ -169,6 +169,7 @@ Options for start
 
 Options for install and upgrade
   --release <tag>      A specific release (default: the latest)
+  --edge               The edge build of the newest main (same as --release edge)
   --from <file>        Install a toolstile-server you built or downloaded yourself
 `;
 

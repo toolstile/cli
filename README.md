@@ -303,7 +303,7 @@ claude mcp add --transport http toolstile http://127.0.0.1:4310/mcp
 | Command | What it does |
 | --- | --- |
 | `server start [--email <you@example.com>]` | Installs on first use and initializes a new instance, then runs the server. `--email` prints an invitation link for that address instead, for instances other people reach over the network |
-| `server install [--release <tag>] [--from <file>]` | Installs the latest release, a named one or a file you built |
+| `server install [--edge \| --release <tag>] [--from <file>]` | Installs the latest release, the edge build of the newest main, a named release or a file you built |
 | `server upgrade` | Refuses while the server runs; backs up the instance, then installs the latest release and keeps the previous executable |
 | `server uninstall` | Removes the executable; your data and backups stay |
 | `server bootstrap`, `operator`, `backup`, `restore`, `version` | Run the server's own commands |
@@ -351,6 +351,10 @@ Node.js 18 and later.
 The npm package is published by [GitHub Actions](.github/workflows/publish.yml)
 with npm trusted publishing and provenance, so each release links back to the
 commit and workflow that built it. No npm token is stored anywhere.
+
+Every merge to main publishes an edge build, `<version>-edge.<short sha>`, under
+the npm `edge` tag: try it with `npx toolstile@edge`. Tagging `v<version>` on main
+publishes the stable release under `latest`, which plain `npx toolstile` uses.
 
 ## License
 
