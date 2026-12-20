@@ -7,8 +7,9 @@ import { ApiError } from "../src/api.js";
 import { browserCommand, gatewayUrl, login, logout, setup, signInUrl } from "../src/commands.js";
 import { audit } from "../src/index.js";
 import { checklist } from "../src/prompt.js";
+import { gatewayFor } from "../src/servers.js";
 import { loadState, saveState, statePath } from "../src/state.js";
-import { CLOUD, fakeApi, gate, makeContext, proxyHarness, put, read, runCli, useTestHome } from "./helpers.js";
+import { CLOUD, fakeApi, gate, LOCAL, makeContext, proxyHarness, put, read, runCli, useTestHome } from "./helpers.js";
 
 const { homeDir, opts, target } = useTestHome("toolstile-connect-");
 const cmd = (client: Parameters<typeof proxyCommand>[0]) => proxyCommand(client, "0.2.0", "linux");
@@ -110,6 +111,19 @@ describe("credentials, server-supplied URLs and checklist", () => {
     expect(gatewayUrl("https://mcp.toolstile.com/mcp")).toBe("https://mcp.toolstile.com/mcp");
     for (const bad of ["http://mcp.toolstile.com/mcp", "https://user:pass@mcp.toolstile.com/mcp", "https://mcp.toolstile.com/mcp?q=1", "ws://localhost/mcp"])
       expect(gatewayUrl(bad), bad).toBeUndefined();
+
+    // Only Toolstile Cloud may hand out a gateway on another origin, and only an HTTPS host under toolstile.com
+    expect(gatewayFor(CLOUD, "https://mcp.toolstile.com/mcp")).toBe("https://mcp.toolstile.com/mcp");
+    expect(gatewayFor(CLOUD, "https://toolstile.com/mcp")).toBe("https://toolstile.com/mcp");
+    for (const hostile of ["https://evil.test/mcp", "https://toolstile.com.evil.test/mcp", "https://eviltoolstile.com/mcp", "https://mcp.toolstile.com:8443/mcp", "http://127.0.0.1:4310/mcp", "http://localhost/mcp", "http://mcp.toolstile.com/mcp", undefined, 42])
+      expect(gatewayFor(CLOUD, hostile), String(hostile)).toBe(`${CLOUD}/mcp`);
+    const selfHosted = "https://toolstile.example.com";
+    expect(gatewayFor(selfHosted, `${selfHosted}/gateway/mcp`)).toBe(`${selfHosted}/gateway/mcp`);
+    for (const hostile of ["https://mcp.toolstile.com/mcp", "https://other.example.com/mcp", "http://127.0.0.1:4310/mcp", "http://toolstile.example.com/mcp"])
+      expect(gatewayFor(selfHosted, hostile), hostile).toBe(`${selfHosted}/mcp`);
+    expect(gatewayFor(LOCAL, `${LOCAL}/other/mcp`)).toBe(`${LOCAL}/other/mcp`);
+    expect(gatewayFor(LOCAL, "http://127.0.0.1:9999/mcp")).toBe(`${LOCAL}/mcp`);
+    expect(gatewayFor(LOCAL, "https://mcp.toolstile.com/mcp")).toBe(`${LOCAL}/mcp`);
 
     const url = signInUrl(`${CLOUD}/device?a=1&calc.exe|whoami`, CLOUD)!.href;
     expect(browserCommand("win32", url)).toEqual(["rundll32", ["url.dll,FileProtocolHandler", url]]);

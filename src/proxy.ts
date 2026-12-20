@@ -1,5 +1,5 @@
 import { MAX_RESPONSE_BYTES, boundedText, deadline } from "./bounds.js";
-import { isObject } from "./parse.js";
+import { isObject } from "./json.js";
 import { StringDecoder } from "node:string_decoder";
 import type { Readable, Writable } from "node:stream";
 
@@ -82,13 +82,17 @@ async function* events(body: ReadableStream<Uint8Array>): AsyncGenerator<{ data:
   if (data.length) yield { data: data.join("\n"), id };
 }
 
+/** Largest JSON-RPC message the proxy accepts from the agent on one line. */
+export const MAX_INPUT_LINE_BYTES = 1024 * 1024;
+
 /** Frame incrementally rather than letting readline queue unbounded complete lines. */
-async function* inputLines(input: Readable): AsyncGenerator<string> {
+export async function* inputLines(input: Readable): AsyncGenerator<string> {
   const decoder = new StringDecoder("utf8");
   let buffer = "";
+  let lineBytes = 0;
   const append = (part: string) => {
-    if (Buffer.byteLength(buffer) + Buffer.byteLength(part) > 1024 * 1024)
-      throw new Error("Input line exceeded the size limit");
+    lineBytes += Buffer.byteLength(part, "utf8");
+    if (lineBytes > MAX_INPUT_LINE_BYTES) throw new Error("Input line exceeded the size limit");
     buffer += part;
   };
   for await (const chunk of input) {
@@ -97,8 +101,10 @@ async function* inputLines(input: Readable): AsyncGenerator<string> {
     let newline: number;
     while ((newline = text.indexOf("\n", start)) !== -1) {
       append(text.slice(start, newline));
-      yield buffer;
+      const line = buffer;
       buffer = "";
+      lineBytes = 0;
+      yield line;
       start = newline + 1;
     }
     append(text.slice(start));

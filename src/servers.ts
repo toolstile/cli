@@ -12,6 +12,40 @@ const LOOPBACK = /^(localhost|127\.\d+\.\d+\.\d+|\[::1\])$/;
 export const isLoopback = (hostname: string) => LOOPBACK.test(hostname);
 export const secureScheme = (url: URL) => url.protocol === "https:" || (url.protocol === "http:" && isLoopback(url.hostname));
 
+function safeUrl(value: unknown): URL | undefined {
+  if (typeof value !== "string") return undefined;
+  try {
+    const url = new URL(value);
+    return !url.username && !url.password && secureScheme(url) ? url : undefined;
+  } catch { return undefined; }
+}
+
+export function gatewayUrl(value: unknown): string | undefined {
+  const url = safeUrl(value);
+  return url && !url.search && !url.hash ? url.href : undefined;
+}
+
+export function signInUrl(value: unknown, server: string): URL | undefined {
+  const url = safeUrl(value);
+  return url?.origin === server ? url : undefined;
+}
+
+const cloudGateway = (url: URL) =>
+  url.protocol === "https:" && !url.port && (url.hostname === "toolstile.com" || url.hostname.endsWith(".toolstile.com"));
+
+/**
+ * The MCP endpoint an agent's token is sent to. A server may only point agents at its own origin;
+ * Toolstile Cloud may also point them at an HTTPS host under toolstile.com. Anything else falls back to `<server>/mcp`.
+ */
+export function gatewayFor(server: string, reported: unknown): string {
+  const href = gatewayUrl(reported);
+  if (href) {
+    const url = new URL(href);
+    if (url.origin === server || (server === DEFAULT_SERVER && cloudGateway(url))) return href;
+  }
+  return `${server}/mcp`;
+}
+
 export function normalizeServer(value: string, source = "--server"): string {
   let url: URL;
   try { url = new URL(value); }

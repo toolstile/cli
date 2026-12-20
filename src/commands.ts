@@ -1,14 +1,12 @@
 import { spawn } from "node:child_process";
 import { hostname } from "node:os";
-import type { Readable, Writable } from "node:stream";
 import { isProxyEntry, ManualEditError, proxyCommand, readEntry, type Target, targets, writeEntry } from "./agents.js";
 import { type Account, type Api, ApiError, type Workspace } from "./api.js";
 import { posixQuote } from "./checks.js";
+import { CLIENT_NAMES, parseClients } from "./clients.js";
 import { checklist, type PromptInput, type PromptOutput } from "./prompt.js";
-import { runProxy } from "./proxy.js";
 import { listNames, type Style, tildify } from "./report.js";
-import { chooseServer, normalizeServer, secureScheme, type ServerChoice, serverFromEnv, UserError } from "./servers.js";
-import { CLIENT_NAMES } from "./sources.js";
+import { chooseServer, DEFAULT_SERVER, gatewayFor, gatewayUrl, normalizeServer, secureScheme, type ServerChoice, serverFromEnv, signInUrl, UserError } from "./servers.js";
 import {
   type AgentLink,
   type Edition,
@@ -21,6 +19,9 @@ import {
   withCurrentState,
 } from "./state.js";
 import type { ClientId } from "./types.js";
+
+export { proxy } from "./proxy-command.js";
+export { gatewayUrl, signInUrl } from "./servers.js";
 
 export interface Context {
   home: string;
@@ -68,24 +69,6 @@ async function compensate(error: unknown, cleanup: () => Promise<void>, remedy: 
       throw new UserError(`${error instanceof Error ? error.message : "Could not save credentials."} ${remedy}`);
   }
   throw error;
-}
-
-function safeUrl(value: unknown): URL | undefined {
-  if (typeof value !== "string") return undefined;
-  try {
-    const url = new URL(value);
-    return !url.username && !url.password && secureScheme(url) ? url : undefined;
-  } catch { return undefined; }
-}
-
-export function gatewayUrl(value: unknown): string | undefined {
-  const url = safeUrl(value);
-  return url && !url.search && !url.hash ? url.href : undefined;
-}
-
-export function signInUrl(value: unknown, server: string): URL | undefined {
-  const url = safeUrl(value);
-  return url?.origin === server ? url : undefined;
 }
 
 export function browserCommand(platform: NodeJS.Platform, url: string): [string, string[]] {
@@ -282,17 +265,6 @@ export function whoami(ctx: Context, options: ServerChoice & { json?: boolean } 
   return signIn && !signIn.expired ? 0 : 1;
 }
 
-function parseClients(list: string | undefined, flag: string): ClientId[] {
-  if (!list) return [];
-  const ids = Object.keys(CLIENT_NAMES) as ClientId[];
-  return list.split(",").map((raw) => {
-    const value = raw.trim().toLowerCase();
-    const match = ids.find((id) => id === value || CLIENT_NAMES[id].toLowerCase().replace(/\s+/g, "-") === value);
-    if (!match) throw new UserError(`${flag}: unknown agent "${raw.trim()}". Use ${ids.join(", ")}.`);
-    return match;
-  });
-}
-
 interface SetupOptions extends ServerChoice {
   enable?: string;
   disable?: string;
@@ -368,8 +340,9 @@ export async function setup(ctx: Context, options: SetupOptions): Promise<number
   const edition = editionOf(account);
   if (edition === "self-hosted" && options.workspace !== undefined) throw new UserError(workspaceOnSelfHosted(server));
 
-  const reported = gatewayUrl(account.mcpUrl);
-  const endpoint = reported && (edition === "cloud" || new URL(reported).origin === server) ? reported : `${server}/mcp`;
+  const endpoint = gatewayFor(server, account.mcpUrl);
+  if (account.mcpUrl !== undefined && endpoint !== gatewayUrl(account.mcpUrl))
+    print(ctx, s.dim(`Ignored the MCP gateway ${server} named: agents may only use its own address${server === DEFAULT_SERVER ? " or an HTTPS host under toolstile.com" : ""}. They will use ${endpoint}.`));
   const workspace = edition === "cloud" ? await chooseWorkspace(ctx, entry, account.workspaces, options.workspace) : undefined;
   const workspaceId = workspace?.id;
   entry.edition = edition;
@@ -542,23 +515,4 @@ export async function setup(ctx: Context, options: SetupOptions): Promise<number
       : `Choose which MCP servers they can use in the dashboard at ${server}`);
   }
   return manual.length ? 1 : 0;
-}
-
-export async function proxy(ctx: Context, agent: string | undefined): Promise<number> {
-  const [client] = parseClients(agent, "--agent");
-  if (!client) throw new UserError("--agent is required");
-  const link = loadState(stateEnv(ctx)).agents[client];
-  if (!link) throw new UserError(`${CLIENT_NAMES[client]} is not enabled on this machine. Run toolstile mcp setup.`);
-  const endpoint = gatewayUrl(link.endpoint ?? `${link.server}/mcp`);
-  if (!endpoint)
-    throw new UserError(`${CLIENT_NAMES[client]}'s saved gateway address is not HTTPS. Run toolstile mcp setup to enable it again.`);
-  await runProxy({
-    endpoint,
-    token: link.token,
-    input: ctx.stdin as Readable,
-    output: ctx.stdout as Writable,
-    log: (message) => ctx.stderr.write(`toolstile: ${message}\n`),
-    fetch: ctx.fetch,
-  });
-  return 0;
 }

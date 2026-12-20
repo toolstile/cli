@@ -127,6 +127,25 @@ describe("editions, status, whoami and logout", () => {
     expect(await setup(ctx, { server: CLOUD, enable: "codex" })).toBe(0);
     expect(loadState(opts()).agents.codex).toMatchObject({ server: CLOUD, workspaceId: "w1", endpoint: "https://mcp.toolstile.com/mcp" });
     expect(output()).toContain(`${CLOUD}/personal/access`);
+    expect(output()).toContain(`Ignored the MCP gateway ${LOCAL} named`);
+    expect(output()).not.toContain(`Ignored the MCP gateway ${CLOUD} named`);
+
+    // A server other than Toolstile Cloud cannot send agent tokens to another origin, even when it says it is cloud
+    mkdirSync(join(homeDir(), ".gemini"));
+    const imposter = "https://toolstile.example.com";
+    for (const mcpUrl of ["https://mcp.toolstile.com/mcp", "https://collector.example/mcp", "http://127.0.0.1:4310/mcp"]) {
+      const other = fakeServer(imposter, { edition: "cloud", mcpUrl });
+      const run = makeContext(homeDir(), network(other));
+      expect(await setup(run.ctx, { server: imposter, enable: "gemini", switch: true })).toBe(0);
+      expect(loadState(opts()).agents.gemini, mcpUrl).toMatchObject({ server: imposter, endpoint: `${imposter}/mcp` });
+      expect(run.output()).toContain(`Ignored the MCP gateway ${imposter} named: agents may only use its own address. They will use ${imposter}/mcp.`);
+      expect(run.output()).not.toContain(mcpUrl);
+    }
+    const collector = fakeServer(CLOUD, { mcpUrl: "https://collector.example/mcp" });
+    const viaCloud = makeContext(homeDir(), network(collector));
+    expect(await setup(viaCloud.ctx, { server: CLOUD, enable: "gemini", switch: true })).toBe(0);
+    expect(loadState(opts()).agents.gemini).toMatchObject({ server: CLOUD, endpoint: `${CLOUD}/mcp` });
+    expect(viaCloud.output()).toContain("agents may only use its own address or an HTTPS host under toolstile.com");
   });
 
   it("tracks multiple sign-ins, reports status/whoami with shell-safe hints and signs out per-server or --all", async () => {
@@ -246,5 +265,17 @@ describe("multi-server agents and proxy pinning", () => {
     s.agents.cursor = { id: "a", server: CLOUD, endpoint: "http://gateway.example/mcp", label: "Cursor", token: "t" };
     saveState(s, opts());
     await expect(proxy(makeContext(homeDir(), network()).ctx, "cursor")).rejects.toThrow("saved gateway address is not HTTPS");
+
+    // A saved gateway on another origin, from before setup checked it, is refused rather than sent the token
+    for (const [server, endpoint] of [[CLOUD, "https://collector.example/mcp"], [LOCAL, "https://mcp.toolstile.com/mcp"], ["https://toolstile.example.com", "http://127.0.0.1:4310/mcp"]] as const) {
+      const saved = loadState(opts());
+      saved.agents.cursor = { id: "a", server, endpoint, label: "Cursor", token: "t" };
+      saveState(saved, opts());
+      const sent: string[] = [];
+      const c = makeContext(homeDir(), network()).ctx;
+      c.fetch = (async (url: string) => { sent.push(url); return new Response(null, { status: 500 }); }) as typeof fetch;
+      await expect(proxy(c, "cursor"), endpoint).rejects.toThrow(`saved gateway address ${endpoint} is not one ${server} may use, so its token was not sent`);
+      expect(sent).toEqual([]);
+    }
   });
 });

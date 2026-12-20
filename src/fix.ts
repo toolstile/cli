@@ -1,12 +1,13 @@
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { applyEdits, modify } from "jsonc-parser";
 import { stringify as stringifyToml } from "smol-toml";
 import { withoutTomlTable } from "./agents.js";
 import { groupBy, insecureHttpUrl, isPinned, packageOf, posixQuote, type Secret, secretsOf, serverLabel, SEVERITY_ORDER, shellPath, words } from "./checks.js";
-import { fileText, updateText, writeText } from "./file-lock.js";
+import { atomicWrite, fileText, updateText, writeText } from "./file-lock.js";
 import { audit, auditDiscovery } from "./index.js";
-import { isObject, jsonIndent, parseConfig } from "./parse.js";
+import { isObject, jsonIndent } from "./json.js";
+import { parseConfig } from "./parse.js";
 import { checklist, type PromptInput, type PromptOutput } from "./prompt.js";
 import { layout, plural, type Style, tildify } from "./report.js";
 import { argKeys, CLIENT_NAMES, discover, type Discovery, pointerJoin, type ScanOptions } from "./sources.js";
@@ -411,14 +412,15 @@ export function applyFixes(plan: Plan, chosen: Fix[], opts: { home: string; now?
   const failed: ApplyResult["failed"] = [];
   const byFile = groupBy(chosen, (fix) => fix.file);
 
-  const texts = new Map<string, { before: string; after: string }>();
+  const texts = new Map<string, { raw: Buffer; before: string; after: string }>();
   for (const [file, fixes] of byFile) {
     const ops = fixes.flatMap((f) => f.ops).filter((op): op is Exclude<Op, { type: "chmod" }> => op.type !== "chmod");
     if (!ops.length) continue;
     try {
-      const before = readFileSync(file, "utf8");
+      const raw = readFileSync(file);
+      const before = raw.toString("utf8");
       const after = editedText(file, before, ops);
-      if (after !== before) texts.set(file, { before, after });
+      if (after !== before) texts.set(file, { raw, before, after });
     } catch (error) {
       const reason = (error as NodeJS.ErrnoException).code ? "the file could not be read" : (error as Error).message;
       for (const fix of fixes) if (fix.ops.some((op) => op.type !== "chmod")) failed.push({ fix, reason });
@@ -440,8 +442,7 @@ export function applyFixes(plan: Plan, chosen: Fix[], opts: { home: string; now?
         text = `${text.replace(/\n?$/, "\n")}export ${name}=${posixQuote(value)}\n`;
       }
       return text;
-    });
-    chmodSync(plan.secretsFile, 0o600);
+    }, 0o600);
     if (plan.profile) {
       const mode = existsSync(plan.profile.path) ? statSync(plan.profile.path).mode & 0o777 : 0o644;
       profileAdded = updateText(plan.profile.path, (current) => {
@@ -463,9 +464,7 @@ export function applyFixes(plan: Plan, chosen: Fix[], opts: { home: string; now?
       let name = flat;
       for (let n = 2; used.has(name); n++) name = `${flat}.${n}`;
       used.add(name);
-      const copy = join(backups, name);
-      copyFileSync(file, copy);
-      chmodSync(copy, 0o600);
+      atomicWrite(join(backups, name), texts.get(file)!.raw, 0o600);
     }
     for (const [file, { before, after }] of texts) writeText(file, after, before);
   }

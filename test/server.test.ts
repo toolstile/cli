@@ -93,6 +93,85 @@ describe.skipIf(process.platform === "win32")("toolstile server", () => {
     expect(readdirSync(serverHome(ctx))).toEqual([]);
   });
 
+  it("caps what a download unpacks to, bounds the checksum file and leaves nothing behind", async () => {
+    // A real executable padded with a long comment: it compresses to almost nothing but unpacks to over 1 MiB
+    const big = Buffer.concat([script("1.0.0"), Buffer.from(`#${" ".repeat(1024 * 1024)}\n`)]);
+    const bomb = { "toolstile-server-linux-x64.br": brotliCompressSync(big), "toolstile-server-linux-x64.sha256": `${sha256(big)}  toolstile-server-linux-x64\n` };
+    expect(bomb["toolstile-server-linux-x64.br"].length).toBeLessThan(1024);
+    const { ctx } = context(bomb, { limits: { bytes: 64 * 1024 } });
+    await expect(install(ctx)).rejects.toThrow(/larger than/);
+    expect(readdirSync(serverHome(ctx))).toEqual([]);
+    expect(await install(context(bomb, { limits: { bytes: big.length } }).ctx)).toBe("1.0.0");
+
+    const padded = context({ ...release("1.0.0"), "toolstile-server-linux-x64.sha256": `${sha256(script("1.0.0"))}${" ".repeat(5000)}` });
+    await expect(install(padded.ctx)).rejects.toThrow(/size limit/);
+    expect(padded.requests.some((url) => url.endsWith(".br"))).toBe(false);
+  });
+
+  it("caps the compressed download too", async () => {
+    const noise = Buffer.from(Array.from({ length: 200 * 1024 }, (_, i) => (i * 2654435761) >>> 24));
+    const { ctx } = context({ "toolstile-server-linux-x64.br": noise, "toolstile-server-linux-x64.sha256": `${sha256(noise)}  x\n` }, { limits: { bytes: 64 * 1024 } });
+    await expect(install(ctx)).rejects.toThrow(/larger than/);
+    expect(readdirSync(serverHome(ctx))).toEqual([]);
+  });
+
+  it("keeps a slow but steady download going, and explains network failures", async () => {
+    const files = release("1.0.0");
+    const br = files["toolstile-server-linux-x64.br"];
+    const trickle = (data: Uint8Array, gapMs: number) => {
+      let offset = 0;
+      return new ReadableStream<Uint8Array>({
+        async pull(c) {
+          await new Promise((r) => setTimeout(r, gapMs));
+          if (offset >= data.length) return c.close();
+          c.enqueue(data.subarray(offset, ++offset));
+        },
+      });
+    };
+    const slow = context({}, {
+      limits: { idleMs: 60 },
+      fetch: (async (url: string) => url.endsWith(".sha256")
+        ? new Response(files["toolstile-server-linux-x64.sha256"])
+        : new Response(trickle(new Uint8Array(br), 15))) as typeof fetch,
+    });
+    const started = Date.now();
+    expect(await install(slow.ctx)).toBe("1.0.0");
+    expect(Date.now() - started).toBeGreaterThan(60);
+
+    const reset = context({}, {
+      fetch: (async () => { throw Object.assign(new TypeError("fetch failed"), { cause: new Error("getaddrinfo ENOTFOUND releases.test") }); }) as typeof fetch,
+    });
+    await expect(install(reset.ctx)).rejects.toThrow("fetch failed: getaddrinfo ENOTFOUND releases.test");
+  });
+
+  it("gives up on a download that stops responding", async () => {
+    const files = release("1.0.0");
+    const hung = context({}, { limits: { idleMs: 20 }, fetch: (() => new Promise(() => {})) as typeof fetch });
+    await expect(install(hung.ctx)).rejects.toThrow(/timed out/);
+
+    const stalledChecksum = context({}, {
+      limits: { idleMs: 20 },
+      fetch: (async () => new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode("ab")); } }))) as typeof fetch,
+    });
+    await expect(install(stalledChecksum.ctx)).rejects.toThrow(/sha256 timed out/);
+
+    const signals: (AbortSignal | undefined)[] = [];
+    const stalled = context({}, {
+      limits: { idleMs: 20 },
+      fetch: (async (url: string, init?: RequestInit) => {
+        signals.push(init?.signal ?? undefined);
+        if (url.endsWith(".sha256")) return new Response(files["toolstile-server-linux-x64.sha256"]);
+        const exe = files["toolstile-server-linux-x64.br"];
+        return new Response(new ReadableStream({ start(c) { c.enqueue(new Uint8Array(exe.subarray(0, 4))); } }));
+      }) as typeof fetch,
+    });
+    await expect(install(stalled.ctx)).rejects.toThrow(/timed out/);
+    expect(readdirSync(serverHome(stalled.ctx))).toEqual([]);
+    expect(signals).toHaveLength(2);
+    expect(signals.every((signal) => signal instanceof AbortSignal)).toBe(true);
+    expect(signals[1]!.aborted).toBe(true);
+  });
+
   it("reads --edge as --release edge, and refuses both together", () => {
     expect(split(["--edge"], ["--release", "--from"]).own).toEqual({ "--release": "edge" });
     expect(split(["--edge"], ["--release"]).forward).toEqual(["--release", "edge"]);

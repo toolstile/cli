@@ -10,19 +10,18 @@ export function fileText(path: string): string | null {
   }
 }
 
-/** Writes to a temporary file and renames atomically; preserves symlinks and mode when `mode` is omitted. */
-export function atomicWrite(link: string, text: string, mode?: number): void {
+/**
+ * Writes to a temporary file and renames it over the target, following symlinks so the link itself is kept.
+ * The temporary file gets `mode` when given, else the target's current mode (0o600 for a new file).
+ */
+export function atomicWrite(link: string, text: string | Uint8Array, mode?: number): void {
   let path = link;
   let perm = mode ?? 0o600;
-  if (mode === undefined) {
-    try {
-      path = realpathSync(link);
-      perm = statSync(path).mode & 0o777;
-    } catch {
-      mkdirSync(dirname(path), { recursive: true });
-    }
-  } else {
-    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  try {
+    path = realpathSync(link);
+    if (mode === undefined) perm = statSync(path).mode & 0o777;
+  } catch {
+    mkdirSync(dirname(path), mode === undefined ? { recursive: true } : { recursive: true, mode: 0o700 });
   }
   const temp = `${path}.toolstile-${process.pid}-${randomUUID()}.tmp`;
   try {
@@ -59,10 +58,11 @@ export function writeText(link: string, text: string, expected?: string) {
   });
 }
 
-export const updateText = (link: string, update: (text: string | null) => string | null): boolean =>
+/** `mode`, when given, is set on the temporary file before it replaces `link`, so the content is never readable with looser permissions. */
+export const updateText = (link: string, update: (text: string | null) => string | null, mode?: number): boolean =>
   withFileLock(link, () => {
     const next = update(fileText(link));
     if (next === null) return false;
-    atomicWrite(link, next);
+    atomicWrite(link, next, mode);
     return true;
   });
