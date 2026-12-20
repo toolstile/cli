@@ -6,7 +6,7 @@ import { type Account, type Api, ApiError, type Workspace } from "./api.js";
 import { posixQuote } from "./checks.js";
 import { checklist, type PromptInput, type PromptOutput } from "./prompt.js";
 import { runProxy } from "./proxy.js";
-import { type Style, tildify } from "./report.js";
+import { listNames, type Style, tildify } from "./report.js";
 import { chooseServer, normalizeServer, secureScheme, type ServerChoice, serverFromEnv, UserError } from "./servers.js";
 import { CLIENT_NAMES } from "./sources.js";
 import {
@@ -21,9 +21,6 @@ import {
   withCurrentState,
 } from "./state.js";
 import type { ClientId } from "./types.js";
-
-export { normalizeServer, UserError };
-export type { ServerChoice };
 
 export interface Context {
   home: string;
@@ -186,7 +183,7 @@ export async function login(ctx: Context, options: ServerChoice & { browser: boo
   return 0;
 }
 
-export interface LogoutOptions extends ServerChoice {
+interface LogoutOptions extends ServerChoice {
   all?: boolean;
 }
 
@@ -220,7 +217,7 @@ export async function logout(ctx: Context, options: LogoutOptions = {}): Promise
   return 0;
 }
 
-export interface SignInSummary {
+interface SignInSummary {
   server: string;
   edition: Edition;
   email: string;
@@ -296,7 +293,7 @@ function parseClients(list: string | undefined, flag: string): ClientId[] {
   });
 }
 
-export interface SetupOptions extends ServerChoice {
+interface SetupOptions extends ServerChoice {
   enable?: string;
   disable?: string;
   workspace?: string;
@@ -304,9 +301,6 @@ export interface SetupOptions extends ServerChoice {
   browser?: boolean;
   switch?: boolean;
 }
-
-const listNames = (names: string[]) =>
-  names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : (names[0] ?? "");
 
 const workspaceOnSelfHosted = (server: string) =>
   `--workspace only applies to Toolstile Cloud; ${server} is a self-hosted server and has no workspaces.`;

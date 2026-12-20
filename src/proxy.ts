@@ -1,4 +1,5 @@
 import { MAX_RESPONSE_BYTES, boundedText, deadline } from "./bounds.js";
+import { isObject } from "./parse.js";
 import { StringDecoder } from "node:string_decoder";
 import type { Readable, Writable } from "node:stream";
 
@@ -7,7 +8,7 @@ import type { Readable, Writable } from "node:stream";
  * so the agent's config holds a command instead of a credential. Messages pass through
  * unchanged; only the transport differs.
  */
-export interface ProxyOptions {
+interface ProxyOptions {
   endpoint: string;
   token: string;
   input: Readable;
@@ -23,8 +24,8 @@ const urgent = (message: Message) => message.method === undefined ||
   (message.id === undefined && message.method !== "notifications/initialized");
 
 function isMessage(value: unknown): value is Message {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const m = value as Record<string, unknown>;
+  if (!isObject(value)) return false;
+  const m = value;
   if (m.jsonrpc !== "2.0") return false;
   if ("id" in m && m.id !== null && typeof m.id !== "string" && !(typeof m.id === "number" && Number.isFinite(m.id))) return false;
   if ("method" in m) return typeof m.method === "string" && !("result" in m) && !("error" in m) &&

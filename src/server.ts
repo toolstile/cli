@@ -5,13 +5,13 @@ import { join, resolve } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createBrotliDecompress } from "node:zlib";
-import { posixQuote } from "./checks.js";
-import { fileText } from "./file-lock.js";
+import { shellQuote } from "./checks.js";
+import { parseOptions } from "./flags.js";
 import type { Style } from "./report.js";
-import { isLoopback, localDataDir, secureScheme } from "./servers.js";
+import { instanceOrigin, isLoopback, localDataDir, secureScheme } from "./servers.js";
 
-export const RELEASES = "https://github.com/toolstile/toolstile/releases";
-export const PLATFORMS = ["darwin-arm64", "linux-arm64", "linux-x64"];
+const RELEASES = "https://github.com/toolstile/toolstile/releases";
+const PLATFORMS = ["darwin-arm64", "linux-arm64", "linux-x64"];
 const NAME = "toolstile-server";
 
 export interface ServerContext {
@@ -20,7 +20,6 @@ export interface ServerContext {
   platform: NodeJS.Platform;
   arch: string;
   fetch: typeof fetch;
-  stdout: NodeJS.WritableStream & { isTTY?: boolean };
   stderr: NodeJS.WritableStream & { isTTY?: boolean };
   style: Style;
   run?: (file: string, args: string[]) => Promise<number>;
@@ -33,11 +32,8 @@ export const serverHome = ({ home, env }: Pick<ServerContext, "home" | "env">) =
 
 export const executablePath = (ctx: Pick<ServerContext, "home" | "env">) => join(serverHome(ctx), NAME);
 
-export function dataDir(ctx: Pick<ServerContext, "home" | "env">, args: string[]): string {
-  const i = args.findIndex((a) => a === "--data-dir" || a.startsWith("--data-dir="));
-  const given = i === -1 ? undefined : args[i]!.includes("=") ? args[i]!.slice(args[i]!.indexOf("=") + 1) : args[i + 1];
-  return resolve(given ?? localDataDir(ctx));
-}
+export const dataDir = (ctx: Pick<ServerContext, "home" | "env">, given?: string) =>
+  resolve(given ?? localDataDir(ctx));
 
 function target(ctx: Pick<ServerContext, "platform" | "arch">): string {
   const id = `${ctx.platform}-${ctx.arch}`;
@@ -187,25 +183,20 @@ export function running(directory: string): number | undefined {
 const INIT_OPTIONS = ["--origin", "--listen", "--port"];
 
 export function split(args: string[], names: string[]) {
+  const hasRelease = names.includes("--release");
+  const { values, rest } = parseOptions(args, {
+    valued: names.map((n) => n.slice(2)),
+    booleans: hasRelease ? ["edge"] : [],
+    allowUnknown: true,
+    error: (message) => new ServerError(message),
+  });
+  if (values.edge && values.release) throw new ServerError("Use either --edge or --release, not both");
+  if (values.edge) values.release = "edge";
   const own: Record<string, string> = {};
-  const rest: string[] = [];
   const forward: string[] = [];
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i]!;
-    const eq = a.indexOf("=");
-    const name = eq === -1 ? a : a.slice(0, eq);
-    // --edge is shorthand for --release edge, the build of the newest main.
-    if (a === "--edge" && names.includes("--release")) {
-      if (own["--release"]) throw new ServerError("Use either --edge or --release, not both");
-      own["--release"] = "edge";
-      forward.push("--release", "edge");
-    } else if (names.includes(name)) {
-      if (name === "--release" && own["--release"]) throw new ServerError("Use either --edge or --release, not both");
-      const value = eq === -1 ? args[++i] : a.slice(eq + 1);
-      if (!value || value.startsWith("-")) throw new ServerError(`${name} needs a value`);
-      own[name] = value;
-      forward.push(name, value);
-    } else rest.push(a);
+  for (const name of names) {
+    const v = values[name.slice(2)];
+    if (typeof v === "string") { own[name] = v; forward.push(name, v); }
   }
   return { own, rest, forward };
 }
@@ -216,7 +207,7 @@ export async function start(ctx: ServerContext, args: string[]): Promise<number>
   const run = runner(ctx);
   const executable = executablePath(ctx);
   if (!existsSync(executable)) await install(ctx);
-  const directory = dataDir(ctx, own["--data-dir"] ? ["--data-dir", own["--data-dir"]] : []);
+  const directory = dataDir(ctx, own["--data-dir"]);
   const pid = running(directory);
   if (pid) throw new ServerError(`The instance in ${directory} is already running (process ${pid})`);
   const data = ["--data-dir", directory];
@@ -225,7 +216,8 @@ export async function start(ctx: ServerContext, args: string[]): Promise<number>
     if ((await run(executable, ["init", ...initArgs, ...data])) !== 0) return 1;
   } else if (initArgs.length)
     throw new ServerError(`${directory} is already initialized; --origin, --listen and --port apply only to a new instance.`);
-  const origin = instanceOrigin(directory);
+  let origin: string | undefined;
+  try { origin = instanceOrigin(directory); } catch {}
   const loopback = origin !== undefined && isLoopbackOrigin(origin);
   if (own["--email"]) {
     if ((await run(executable, ["bootstrap", own["--email"], ...data])) !== 0) return 1;
@@ -239,8 +231,6 @@ export async function start(ctx: ServerContext, args: string[]): Promise<number>
   return run(executable, ["start", ...rest, ...data]);
 }
 
-export const shellQuote = (value: string) => (/^[\w./~-]+$/.test(value) ? value : posixQuote(value));
-
 export function isLoopbackOrigin(origin: string): boolean {
   try {
     const url = new URL(origin);
@@ -248,17 +238,10 @@ export function isLoopbackOrigin(origin: string): boolean {
   } catch { return false; }
 }
 
-function instanceOrigin(directory: string): string | undefined {
-  try {
-    const origin = (JSON.parse(fileText(join(directory, "instance.json")) ?? "") as { origin?: unknown }).origin;
-    return typeof origin === "string" ? origin : undefined;
-  } catch { return undefined; }
-}
-
 export async function upgrade(ctx: ServerContext, args: string[]): Promise<number> {
   const { own, rest } = split(args, ["--release", "--from", "--data-dir"]);
   if (rest.length) throw new ServerError(`Unknown option: ${rest[0]}`);
-  const directory = dataDir(ctx, own["--data-dir"] ? ["--data-dir", own["--data-dir"]] : []);
+  const directory = dataDir(ctx, own["--data-dir"]);
   const pid = running(directory);
   if (pid) throw new ServerError(`Stop the server first (process ${pid}), then upgrade.`);
   const executable = executablePath(ctx);

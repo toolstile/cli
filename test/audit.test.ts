@@ -1,4 +1,3 @@
-import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it } from "vite-plus/test";
@@ -8,7 +7,7 @@ import { audit } from "../src/index.js";
 import { redact, renderJson, renderReport, style } from "../src/report.js";
 import { classify } from "../src/secrets.js";
 import { exposureOf } from "../src/sources.js";
-import { API_KEY, CLI, GITHUB_TOKEN, OPENAI_KEY, put, read, useTempDir } from "./helpers.js";
+import { API_KEY, GITHUB_TOKEN, OPENAI_KEY, put, read, runCli, useTempDir } from "./helpers.js";
 
 const homeDir = useTempDir("toolstile-home-");
 let home: string, project: string;
@@ -174,22 +173,46 @@ describe("audit", () => {
 describe("cli", () => {
   it("supports --json, --fail-on, --card, --redact and rejects unknown options", () => {
     put(join(home, ".cursor", "mcp.json"), { mcpServers: { gh: { command: "npx", args: ["-y", "gh-mcp"], env: { TOKEN: GITHUB_TOKEN } } } }, 0o600);
-    const env = { ...process.env, HOME: home, USERPROFILE: home, NO_COLOR: "1" };
-    const ok = execFileSync("node", [CLI, "audit", "--json", "--no-project"], { env, encoding: "utf8" });
-    expect(JSON.parse(ok).findings).toHaveLength(2);
-    expect(ok).not.toContain(GITHUB_TOKEN);
+    const ok = runCli(home, ["audit", "--json", "--no-project"]);
+    expect(ok.status).toBe(0);
+    expect(JSON.parse(ok.stdout).findings).toHaveLength(2);
+    expect(ok.stdout).not.toContain(GITHUB_TOKEN);
 
-    const failed = spawnSync("node", [CLI, "--no-project", "--fail-on", "high"], { env, encoding: "utf8" });
+    const failed = runCli(home, ["--no-project", "--fail-on", "high"]);
     expect(failed.status).toBe(1);
     expect(failed.stdout).toContain("Plaintext secrets (1)");
 
     const card = join(home, "card.svg");
-    expect(spawnSync("node", [CLI, "--no-project", "--card", card], { env, encoding: "utf8" }).status).toBe(0);
+    expect(runCli(home, ["--no-project", "--card", card]).status).toBe(0);
     expect(read(card)).toContain("npx toolstile audit");
 
     put(join(home, ".codex", "config.toml"), `[mcp_servers.x]\nAPI_KEY = "${OPENAI_KEY}\n`, 0o600);
-    const broken = execFileSync("node", [CLI, "audit", "--json", "--no-project", "--redact"], { env, encoding: "utf8" });
-    expect(broken).not.toContain(OPENAI_KEY.slice(0, 12));
-    expect(spawnSync("node", [CLI, "--nope"], { encoding: "utf8" }).status).toBe(2);
+    const broken = runCli(home, ["audit", "--json", "--no-project", "--redact"]);
+    expect(broken.status).toBe(0);
+    expect(broken.stdout).not.toContain(OPENAI_KEY.slice(0, 12));
+    expect(runCli(home, ["--nope"]).status).toBe(2);
+  });
+
+  it("handles inline empty values, boolean=value flags and auto-approved JSON fix text", () => {
+    put(join(home, ".claude", "settings.json"), { permissions: { allow: ["mcp__github__*"] } }, 0o600);
+
+    const projectEmpty = runCli(home, ["audit", "--json", "--project="]);
+    expect(projectEmpty.status).toBe(0);
+    expect(projectEmpty.stderr).not.toContain("needs a value");
+
+    const jsonBoolVal = runCli(home, ["audit", "--json=1", "--no-project"]);
+    expect(jsonBoolVal.status).toBe(0);
+    const parsed = JSON.parse(jsonBoolVal.stdout) as { findings: { rule: string; fix: string }[] };
+    expect(parsed.findings).toContainEqual(
+      expect.objectContaining({
+        rule: "auto-approved-tools",
+        fix: "Allow specific read-only tools (mcp__server__tool) instead of whole servers.",
+      }),
+    );
+
+    const failOnEmpty = runCli(home, ["audit", "--no-project", "--fail-on="]);
+    expect(failOnEmpty.status).toBe(2);
+    expect(failOnEmpty.stderr).toContain("--fail-on must be high, medium or low");
+    expect(failOnEmpty.stderr).not.toContain("needs a value");
   });
 });

@@ -1,6 +1,6 @@
 import { emitKeypressEvents } from "node:readline";
 
-export interface Choice {
+interface Choice {
   label: string;
   hint?: string;
   checked: boolean;

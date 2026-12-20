@@ -1,5 +1,5 @@
 import { boundedText, deadline } from "./bounds.js";
-export const CLIENT_ID = "toolstile-cli";
+const CLIENT_ID = "toolstile-cli";
 
 export class ApiError extends Error {
   constructor(readonly status: number, message: string, readonly code?: string) {

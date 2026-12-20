@@ -50,3 +50,19 @@ export function withFileLock<T>(path: string, run: () => T, dirMode?: number): T
   try { return run(); }
   finally { rmSync(lock, { recursive: true }); }
 }
+
+export function writeText(link: string, text: string, expected?: string) {
+  return withFileLock(link, () => {
+    if (expected !== undefined && fileText(link) !== expected)
+      throw new Error("The config changed while it was being edited; run the command again.");
+    atomicWrite(link, text);
+  });
+}
+
+export const updateText = (link: string, update: (text: string | null) => string | null): boolean =>
+  withFileLock(link, () => {
+    const next = update(fileText(link));
+    if (next === null) return false;
+    atomicWrite(link, next);
+    return true;
+  });

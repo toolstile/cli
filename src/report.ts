@@ -1,3 +1,4 @@
+import { groupBy, RULES } from "./checks.js";
 import { CLIENT_NAMES } from "./sources.js";
 import type { AuditResult, Finding, Severity } from "./types.js";
 
@@ -22,7 +23,11 @@ export function style(color: boolean): Style {
 export const tildify = (path: string, home: string) =>
   home && (path === home || path.startsWith(home + "/") || path.startsWith(home + "\\")) ? "~" + path.slice(home.length) : path;
 
-export const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+export const plural = (n: number, word: string, withCount = true) =>
+  `${withCount ? `${n} ` : ""}${word}${n === 1 ? "" : "s"}`;
+
+export const listNames = (names: string[]) =>
+  names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : (names[0] ?? "");
 
 export function counts(findings: Finding[]) {
   const c = { high: 0, medium: 0, low: 0, info: 0, secrets: 0 };
@@ -55,50 +60,7 @@ export function redact(r: AuditResult, home: string, project: string | null): Au
   };
 }
 
-const GROUPS: Record<string, { heading: string; why: string; fix: string }> = {
-  "plaintext-secret": {
-    heading: "Plaintext secrets",
-    why: "Anything that can read these files can use the credentials, including backups, dotfile syncs and other tools.",
-    fix: "Move them into environment variables, or use the server's OAuth sign-in. Rotate any secret in a file that was shared or synced.",
-  },
-  "insecure-transport": {
-    heading: "Unencrypted remote servers",
-    why: "Requests, tool results and any credentials travel over plain http://.",
-    fix: "Use the server's https:// endpoint.",
-  },
-  "privileged-container": {
-    heading: "Containers with host-level access",
-    why: "--privileged, the Docker socket and host networking give the server effective control of this machine.",
-    fix: "Remove them unless the server truly needs them.",
-  },
-  "copied-secret": {
-    heading: "Credentials copied into several files",
-    why: "Rotating or revoking one of these means finding every copy.",
-    fix: "Keep one copy in your environment or keychain and reference it from each client, or route the clients through one gateway.",
-  },
-  "readable-config": {
-    heading: "Files with secrets that other accounts can read",
-    why: "The file and every folder above it are open, so other accounts on this machine can read the secrets.",
-    fix: "Restrict each file to your user with chmod 600.",
-  },
-  "unpinned-package": {
-    heading: "Unpinned packages",
-    why: "Each start runs whatever version is newest, so a compromised or broken release runs with the server's access.",
-    fix: "Pin an exact version (an image digest or exact tag for Docker).",
-  },
-  "broad-filesystem": {
-    heading: "Filesystem servers with broad access",
-    why: "The allowed root includes SSH keys, cloud credentials and every other config file.",
-    fix: "Allow only the project folders the agent needs.",
-  },
-  "auto-approved-tools": {
-    heading: "Tools that run without asking",
-    why: "A prompt injection in a web page, issue or email the agent reads can call these, including write and delete tools.",
-    fix: "Approve specific read-only tools (mcp__server__tool) instead of whole servers.",
-  },
-};
-
-export function wrap(text: string, width: number, indent = ""): string {
+function wrap(text: string, width: number, indent = ""): string {
   const lines: string[] = [];
   let line = "";
   for (const word of text.split(/\s+/).filter(Boolean)) {
@@ -112,17 +74,22 @@ export function wrap(text: string, width: number, indent = ""): string {
   return lines.join(`\n${indent}`);
 }
 
+export function layout(columns = 80) {
+  const width = Math.max(40, Math.min(columns, 100) - 1);
+  const para = (text: string, indent = "  ") => indent + wrap(text, width - indent.length, indent);
+  return { width, para };
+}
+
 const SEVERITIES: Severity[] = ["high", "medium", "low"];
 
 export function renderReport(r: AuditResult, home: string, s: Style, redacted = false, columns = 80): string {
-  const width = Math.max(40, Math.min(columns, 100) - 1);
-  const para = (text: string, indent = "  ") => indent + wrap(text, width - indent.length, indent);
+  const { width, para } = layout(columns);
   const lines = ["", `${s.bold("toolstile audit")} ${s.dim("· local MCP config check · nothing leaves this machine")}`, ""];
 
   if (r.files.length === 0 && r.unreadable.length === 0) {
     lines.push(
       "No MCP client configs found.",
-      s.dim("Looked for Claude Code, Claude Desktop, Cursor, Codex, VS Code, Windsurf, Devin Desktop, Gemini CLI and Cline."),
+      s.dim(wrap(`Looked for ${listNames(Object.values(CLIENT_NAMES))}.`, width)),
       "",
     );
     return lines.join("\n");
@@ -138,10 +105,9 @@ export function renderReport(r: AuditResult, home: string, s: Style, redacted = 
   lines.push("");
 
   for (const severity of SEVERITIES) {
-    const byRule = new Map<string, Finding[]>();
-    for (const f of r.findings) if (f.severity === severity) byRule.set(f.rule, [...(byRule.get(f.rule) ?? []), f]);
+    const byRule = groupBy(r.findings.filter((f) => f.severity === severity), (f) => f.rule);
     for (const [rule, list] of byRule) {
-      const group = GROUPS[rule];
+      const group = RULES[rule];
       lines.push(`${s.sev(severity, severity.toUpperCase())}  ${s.bold(group?.heading ?? list[0]!.title)} ${s.dim(`(${list.length})`)}`);
       lines.push(para(group?.why ?? list[0]!.detail), "");
       for (const f of list) {

@@ -22,7 +22,7 @@ export function normalizeServer(value: string, source = "--server"): string {
   return url.origin;
 }
 
-export interface LocalEnv {
+interface LocalEnv {
   home?: string;
   env?: Record<string, string | undefined>;
 }
@@ -31,23 +31,30 @@ export interface LocalEnv {
 export const localDataDir = ({ home = homedir(), env = process.env }: LocalEnv = {}) =>
   env.TOOLSTILE_DATA_DIR || join(home, ".local", "share", "toolstile");
 
+/** Reads `origin` from `instance.json`; throws SyntaxError on invalid JSON or TypeError on non-string origin. */
+export function instanceOrigin(directory: string): string | undefined {
+  const text = fileText(join(directory, "instance.json"));
+  if (text === null) return undefined;
+  const origin = (JSON.parse(text) as { origin?: unknown } | null)?.origin;
+  if (origin === undefined) return undefined;
+  if (typeof origin !== "string") throw new TypeError("invalid origin");
+  return origin;
+}
+
 /** Reads only `origin` from `instance.json` without quoting the file in errors. */
 export function localServer(opts: LocalEnv = {}): string {
-  const path = join(localDataDir(opts), "instance.json");
-  let text: string | null;
-  try { text = fileText(path); }
-  catch { throw new UserError(`Could not read ${path}. Use --server <url> instead of --local.`); }
-  if (text === null) return DEFAULT_LOCAL_SERVER;
-  let origin: unknown;
-  try { origin = (JSON.parse(text) as { origin?: unknown } | null)?.origin; }
-  catch { throw new UserError(`${path} is not valid JSON. Use --server <url> instead of --local.`); }
-  if (origin === undefined) return DEFAULT_LOCAL_SERVER;
-  try {
-    if (typeof origin !== "string") throw 0;
-    return normalizeServer(origin);
-  } catch {
-    throw new UserError(`${path} has no valid origin. Use --server <url> instead of --local.`);
+  const dir = localDataDir(opts);
+  const path = join(dir, "instance.json");
+  let origin: string | undefined;
+  try { origin = instanceOrigin(dir); }
+  catch (error) {
+    const reason = error instanceof SyntaxError ? "is not valid JSON"
+      : error instanceof TypeError ? "has no valid origin" : null;
+    throw new UserError(reason ? `${path} ${reason}. Use --server <url> instead of --local.` : `Could not read ${path}. Use --server <url> instead of --local.`);
   }
+  if (origin === undefined) return DEFAULT_LOCAL_SERVER;
+  try { return normalizeServer(origin); }
+  catch { throw new UserError(`${path} has no valid origin. Use --server <url> instead of --local.`); }
 }
 
 export interface ServerChoice {

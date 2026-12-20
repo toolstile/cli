@@ -5,10 +5,10 @@ import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { Writable } from "node:stream";
 import { afterEach, expect, it, vi } from "vite-plus/test";
-import { writeEntry, writeText } from "../src/agents.js";
+import { writeEntry } from "../src/agents.js";
 import { createApi } from "../src/api.js";
 import { boundedText, MAX_RESPONSE_BYTES } from "../src/bounds.js";
-import { withFileLock } from "../src/file-lock.js";
+import { withFileLock, writeText } from "../src/file-lock.js";
 import { loadState, saveState } from "../src/state.js";
 import { CLOUD, jsonResp, proxyHarness, read, tick, useTempDir } from "./helpers.js";
 
