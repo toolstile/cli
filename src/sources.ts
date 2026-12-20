@@ -1,7 +1,11 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { ConfigParseError, isObject, parseConfig } from "./parse.js";
+import { CLIENT_NAMES } from "./clients.js";
+import { isObject } from "./json.js";
+import { ConfigParseError, parseConfig } from "./parse.js";
 import type { ApprovalSetting, ClientId, ConfigFile, ServerEntry } from "./types.js";
+
+export { CLIENT_NAMES };
 
 export interface ScanOptions {
   home: string;
@@ -20,22 +24,6 @@ interface UserTarget {
   folders: string[];
   kind: Kind;
 }
-
-export const CLIENT_NAMES: Record<ClientId, string> = {
-  "claude-code": "Claude Code",
-  "claude-desktop": "Claude Desktop",
-  cursor: "Cursor",
-  codex: "Codex",
-  vscode: "VS Code",
-  windsurf: "Windsurf",
-  devin: "Devin Desktop",
-  gemini: "Gemini CLI",
-  cline: "Cline",
-  grok: "Grok Build",
-  opencode: "OpenCode",
-  kiro: "Kiro",
-  antigravity: "Antigravity",
-};
 
 function appData({ home, platform, env }: Omit<ScanOptions, "cwd">): string {
   if (platform === "darwin") return join(home, "Library", "Application Support");

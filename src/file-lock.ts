@@ -59,10 +59,11 @@ export function writeText(link: string, text: string, expected?: string) {
   });
 }
 
-export const updateText = (link: string, update: (text: string | null) => string | null): boolean =>
+/** `mode`, when given, is set on the temporary file before it replaces `link`, so the content is never readable with looser permissions. */
+export const updateText = (link: string, update: (text: string | null) => string | null, mode?: number): boolean =>
   withFileLock(link, () => {
     const next = update(fileText(link));
     if (next === null) return false;
-    atomicWrite(link, next);
+    atomicWrite(link, next, mode);
     return true;
   });

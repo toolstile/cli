@@ -3,16 +3,15 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { createApi } from "./api.js";
-import { renderCard, shareText, shareUrl } from "./card.js";
-import { SEVERITY_ORDER } from "./checks.js";
-import { type Context, login, logout, proxy, setup, status, whoami } from "./commands.js";
-import { runFix } from "./fix.js";
+import type { Context } from "./commands.js";
 import { parseOptions } from "./flags.js";
-import { audit } from "./index.js";
-import { redact, renderJson, renderReport, style } from "./report.js";
-import { install, passthrough, ServerError, split, start, uninstall, upgrade, type ServerContext } from "./server.js";
+import type { ServerContext } from "./server.js";
 import { UserError } from "./servers.js";
+import { style } from "./style.js";
 import type { Severity } from "./types.js";
+
+// Commands load their modules on demand so `mcp proxy`, which agents start often, and --help stay fast.
+const commands = () => import("./commands.js");
 
 const HELP = `toolstile: audit your MCP configs and connect your agents to Toolstile
 
@@ -238,20 +237,20 @@ type Flags = Record<string, string | true>;
 const str = (flags: Flags, name: string) => (typeof flags[name] === "string" ? (flags[name] as string) : undefined);
 
 const ACTIONS: Record<string, { group: "auth" | "mcp"; valued: string[]; booleans: string[]; run: (ctx: Context, f: Flags) => Promise<number> | number }> = {
-  login: { group: "auth", valued: ["server"], booleans: ["local", "no-browser"], run: (ctx, f) => login(ctx, { server: str(f, "server"), local: f.local === true, browser: !f["no-browser"] }) },
-  logout: { group: "auth", valued: ["server"], booleans: ["local", "all"], run: (ctx, f) => logout(ctx, { server: str(f, "server"), local: f.local === true, all: f.all === true }) },
-  status: { group: "auth", valued: [], booleans: ["json"], run: (ctx, f) => status(ctx, { json: f.json === true }) },
-  whoami: { group: "auth", valued: ["server"], booleans: ["local", "json"], run: (ctx, f) => whoami(ctx, { server: str(f, "server"), local: f.local === true, json: f.json === true }) },
+  login: { group: "auth", valued: ["server"], booleans: ["local", "no-browser"], run: async (ctx, f) => (await commands()).login(ctx, { server: str(f, "server"), local: f.local === true, browser: !f["no-browser"] }) },
+  logout: { group: "auth", valued: ["server"], booleans: ["local", "all"], run: async (ctx, f) => (await commands()).logout(ctx, { server: str(f, "server"), local: f.local === true, all: f.all === true }) },
+  status: { group: "auth", valued: [], booleans: ["json"], run: async (ctx, f) => (await commands()).status(ctx, { json: f.json === true }) },
+  whoami: { group: "auth", valued: ["server"], booleans: ["local", "json"], run: async (ctx, f) => (await commands()).whoami(ctx, { server: str(f, "server"), local: f.local === true, json: f.json === true }) },
   setup: {
     group: "mcp",
     valued: ["enable", "disable", "workspace", "device-name", "server"],
     booleans: ["no-browser", "local", "switch"],
-    run: (ctx, f) => setup(ctx, {
+    run: async (ctx, f) => (await commands()).setup(ctx, {
       enable: str(f, "enable"), disable: str(f, "disable"), workspace: str(f, "workspace"), deviceName: str(f, "device-name"),
       server: str(f, "server"), local: f.local === true, browser: !f["no-browser"], switch: f.switch === true,
     }),
   },
-  proxy: { group: "mcp", valued: ["agent"], booleans: [], run: (ctx, f) => proxy(ctx, str(f, "agent")) },
+  proxy: { group: "mcp", valued: ["agent"], booleans: [], run: async (ctx, f) => (await import("./proxy-command.js")).proxy(ctx, str(f, "agent")) },
 };
 
 async function command(argv: string[]): Promise<number> {
@@ -285,6 +284,7 @@ async function server(argv: string[]): Promise<number> {
     process.stdout.write(SERVER_HELP);
     return 0;
   }
+  const { install, passthrough, ServerError, split, start, uninstall, upgrade } = await import("./server.js");
   const ctx: ServerContext = {
     home: homedir(), env: process.env, platform: process.platform, arch: process.arch,
     fetch: (...args) => fetch(...args), stderr: process.stderr, style: style(useColor(process.stderr)),
@@ -320,11 +320,15 @@ async function main(): Promise<number> {
 
   const home = homedir();
   if (args.fix) {
+    const { runFix } = await import("./fix.js");
     return runFix({
       home, cwd: args.project, platform: process.platform, env: process.env,
       stdin: process.stdin, stdout: process.stdout, style: style(useColor(process.stdout)), yes: args.yes, dryRun: args.dryRun,
     });
   }
+  const [{ audit }, { redact, renderJson, renderReport }, { SEVERITY_ORDER }] = await Promise.all([
+    import("./index.js"), import("./report.js"), import("./checks.js"),
+  ]);
   const raw = audit({ home, cwd: args.project });
   const result = args.redact ? redact(raw, home, args.project) : raw;
   const s = style(!args.json && useColor(process.stdout));
@@ -334,6 +338,7 @@ async function main(): Promise<number> {
   if (args.card) {
     if (result.grade === null) process.stderr.write("No MCP servers found, so there is no grade to put on a card.\n");
     else {
+      const { renderCard, shareText, shareUrl } = await import("./card.js");
       const written = await writeCard(resolve(args.card), renderCard(result));
       (args.json ? process.stderr : process.stdout).write(`Card written to ${written}\n\n${shareText(result)}\n\nPost it: ${shareUrl(result)}\n`);
     }

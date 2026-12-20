@@ -3,12 +3,13 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
-import { Writable } from "node:stream";
+import { Readable, Writable } from "node:stream";
 import { afterEach, expect, it, vi } from "vite-plus/test";
 import { writeEntry } from "../src/agents.js";
 import { createApi } from "../src/api.js";
 import { boundedText, MAX_RESPONSE_BYTES } from "../src/bounds.js";
 import { withFileLock, writeText } from "../src/file-lock.js";
+import { inputLines, MAX_INPUT_LINE_BYTES } from "../src/proxy.js";
 import { loadState, saveState } from "../src/state.js";
 import { CLOUD, jsonResp, proxyHarness, read, tick, useTempDir } from "./helpers.js";
 
@@ -219,6 +220,27 @@ it("bounds control floods, malformed floods, oversized stdin and batch error dra
   expect(calls).toBe(1);
   for (let i = 0; i < 65; i++) { cbs.shift()!(); for (let j = 0; j < 3; j++) await tick(); }
   pDrain.input.end(); await pDrain.done;
+});
+
+it("frames stdin lines by UTF-8 bytes in linear time and resets the limit on every line", async () => {
+  const collect = async (chunks: (string | Buffer)[]) => { const out: string[] = []; for await (const line of inputLines(Readable.from(chunks))) out.push(line); return out; };
+  const wide = "é".repeat(MAX_INPUT_LINE_BYTES / 2);
+  const pieces = (text: string, size: number) => Array.from({ length: Math.ceil(text.length / size) }, (_, i) => text.slice(i * size, (i + 1) * size));
+  expect(await collect([...pieces(`${wide}\n${wide}\n`, 4096), "tail"])).toEqual([wide, wide, "tail"]);
+  // A multi-byte character split across chunks is decoded, and counted, once
+  const split = Buffer.from(`a${"é"}\n`);
+  expect(await collect([split.subarray(0, 2), split.subarray(2)])).toEqual(["aé"]);
+  await expect(collect([`${wide}é`])).rejects.toThrow("Input line exceeded the size limit");
+  await expect(collect([...pieces(`${"x".repeat(MAX_INPUT_LINE_BYTES)}x\n`, 1024)])).rejects.toThrow("Input line exceeded the size limit");
+
+  // Each chunk is measured once, not the whole line so far on every chunk
+  const measured = vi.spyOn(Buffer, "byteLength");
+  try {
+    const line = "y".repeat(MAX_INPUT_LINE_BYTES - 1);
+    expect(await collect(pieces(`${line}\n`, 256))).toEqual([line]);
+    const total = measured.mock.calls.reduce((sum, [value]) => sum + (typeof value === "string" ? value.length : 0), 0);
+    expect(total).toBeLessThanOrEqual(MAX_INPUT_LINE_BYTES * 2);
+  } finally { measured.mockRestore(); }
 });
 
 it("handles chunked SSE events, cancels rejected GET streams and exits cleanly", async () => {

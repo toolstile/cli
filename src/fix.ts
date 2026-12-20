@@ -1,12 +1,13 @@
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { applyEdits, modify } from "jsonc-parser";
 import { stringify as stringifyToml } from "smol-toml";
 import { withoutTomlTable } from "./agents.js";
 import { groupBy, insecureHttpUrl, isPinned, packageOf, posixQuote, type Secret, secretsOf, serverLabel, SEVERITY_ORDER, shellPath, words } from "./checks.js";
-import { fileText, updateText, writeText } from "./file-lock.js";
+import { atomicWrite, fileText, updateText, writeText } from "./file-lock.js";
 import { audit, auditDiscovery } from "./index.js";
-import { isObject, jsonIndent, parseConfig } from "./parse.js";
+import { isObject, jsonIndent } from "./json.js";
+import { parseConfig } from "./parse.js";
 import { checklist, type PromptInput, type PromptOutput } from "./prompt.js";
 import { layout, plural, type Style, tildify } from "./report.js";
 import { argKeys, CLIENT_NAMES, discover, type Discovery, pointerJoin, type ScanOptions } from "./sources.js";
@@ -440,8 +441,7 @@ export function applyFixes(plan: Plan, chosen: Fix[], opts: { home: string; now?
         text = `${text.replace(/\n?$/, "\n")}export ${name}=${posixQuote(value)}\n`;
       }
       return text;
-    });
-    chmodSync(plan.secretsFile, 0o600);
+    }, 0o600);
     if (plan.profile) {
       const mode = existsSync(plan.profile.path) ? statSync(plan.profile.path).mode & 0o777 : 0o644;
       profileAdded = updateText(plan.profile.path, (current) => {
@@ -463,9 +463,7 @@ export function applyFixes(plan: Plan, chosen: Fix[], opts: { home: string; now?
       let name = flat;
       for (let n = 2; used.has(name); n++) name = `${flat}.${n}`;
       used.add(name);
-      const copy = join(backups, name);
-      copyFileSync(file, copy);
-      chmodSync(copy, 0o600);
+      atomicWrite(join(backups, name), texts.get(file)!.before, 0o600);
     }
     for (const [file, { before, after }] of texts) writeText(file, after, before);
   }

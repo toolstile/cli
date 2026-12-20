@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { atomicWrite, fileText, withFileLock } from "./file-lock.js";
-import { isObject, jsonIndent, parseConfig } from "./parse.js";
+import { isObject, jsonIndent } from "./json.js";
+import { parseConfig } from "./parse.js";
 import { CLIENT_NAMES, type TargetFormat, userTargets } from "./sources.js";
 import type { ClientId } from "./types.js";
 

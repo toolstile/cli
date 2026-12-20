@@ -1,7 +1,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { atomicWrite, fileText, withFileLock } from "./file-lock.js";
-import { isObject } from "./parse.js";
+import { isObject } from "./json.js";
 import { DEFAULT_SERVER, secureScheme } from "./servers.js";
 import type { ClientId } from "./types.js";
 
