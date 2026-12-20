@@ -6,7 +6,7 @@ import { posixQuote } from "./checks.js";
 import { CLIENT_NAMES, parseClients } from "./clients.js";
 import { checklist, type PromptInput, type PromptOutput } from "./prompt.js";
 import { listNames, type Style, tildify } from "./report.js";
-import { chooseServer, gatewayFor, normalizeServer, secureScheme, type ServerChoice, serverFromEnv, signInUrl, UserError } from "./servers.js";
+import { chooseServer, DEFAULT_SERVER, gatewayFor, gatewayUrl, normalizeServer, secureScheme, type ServerChoice, serverFromEnv, signInUrl, UserError } from "./servers.js";
 import {
   type AgentLink,
   type Edition,
@@ -341,6 +341,8 @@ export async function setup(ctx: Context, options: SetupOptions): Promise<number
   if (edition === "self-hosted" && options.workspace !== undefined) throw new UserError(workspaceOnSelfHosted(server));
 
   const endpoint = gatewayFor(server, account.mcpUrl);
+  if (account.mcpUrl !== undefined && endpoint !== gatewayUrl(account.mcpUrl))
+    print(ctx, s.dim(`Ignored the MCP gateway ${server} named: agents may only use its own address${server === DEFAULT_SERVER ? " or an HTTPS host under toolstile.com" : ""}. They will use ${endpoint}.`));
   const workspace = edition === "cloud" ? await chooseWorkspace(ctx, entry, account.workspaces, options.workspace) : undefined;
   const workspaceId = workspace?.id;
   entry.edition = edition;

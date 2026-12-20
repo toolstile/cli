@@ -16,7 +16,9 @@ export async function proxy(ctx: Context, agent: string | undefined): Promise<nu
   if (!endpoint)
     throw new UserError(`${CLIENT_NAMES[client]}'s saved gateway address is not HTTPS. Run toolstile mcp setup to enable it again.`);
   if (gatewayFor(link.server, endpoint) !== endpoint)
-    throw new UserError(`${CLIENT_NAMES[client]}'s saved gateway address is not on ${link.server}. Run toolstile mcp setup to enable it again.`);
+    throw new UserError(
+      `${CLIENT_NAMES[client]}'s saved gateway address ${endpoint} is not one ${link.server} may use, so its token was not sent. Run toolstile mcp setup to enable it again.`,
+    );
   await runProxy({
     endpoint,
     token: link.token,

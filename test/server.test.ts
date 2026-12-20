@@ -98,7 +98,7 @@ describe.skipIf(process.platform === "win32")("toolstile server", () => {
     const bomb = { "toolstile-server-linux-x64.br": brotliCompressSync(big), "toolstile-server-linux-x64.sha256": `${sha256(big)}  toolstile-server-linux-x64\n` };
     expect(bomb["toolstile-server-linux-x64.br"].length).toBeLessThan(1024);
     const { ctx } = context(bomb, { limits: { bytes: 64 * 1024 } });
-    await expect(install(ctx)).rejects.toThrow(/unpacks to more than/);
+    await expect(install(ctx)).rejects.toThrow(/larger than/);
     expect(readdirSync(serverHome(ctx))).toEqual([]);
     expect(await install(context(bomb, { limits: { bytes: big.length } }).ctx).catch((e: Error) => e.message)).toMatch(/does not run on this machine/);
 
@@ -107,10 +107,52 @@ describe.skipIf(process.platform === "win32")("toolstile server", () => {
     expect(padded.requests.some((url) => url.endsWith(".br"))).toBe(false);
   });
 
+  it("caps the compressed download too", async () => {
+    const noise = Buffer.from(Array.from({ length: 200 * 1024 }, (_, i) => (i * 2654435761) >>> 24));
+    const { ctx } = context({ "toolstile-server-linux-x64.br": noise, "toolstile-server-linux-x64.sha256": `${sha256(noise)}  x\n` }, { limits: { bytes: 64 * 1024 } });
+    await expect(install(ctx)).rejects.toThrow(/larger than/);
+    expect(readdirSync(serverHome(ctx))).toEqual([]);
+  });
+
+  it("keeps a slow but steady download going, and explains network failures", async () => {
+    const files = release("1.0.0");
+    const br = files["toolstile-server-linux-x64.br"];
+    const trickle = (data: Uint8Array, gapMs: number) => {
+      let offset = 0;
+      return new ReadableStream<Uint8Array>({
+        async pull(c) {
+          await new Promise((r) => setTimeout(r, gapMs));
+          if (offset >= data.length) return c.close();
+          c.enqueue(data.subarray(offset, ++offset));
+        },
+      });
+    };
+    const slow = context({}, {
+      limits: { idleMs: 60 },
+      fetch: (async (url: string) => url.endsWith(".sha256")
+        ? new Response(files["toolstile-server-linux-x64.sha256"])
+        : new Response(trickle(new Uint8Array(br), 15))) as typeof fetch,
+    });
+    const started = Date.now();
+    expect(await install(slow.ctx)).toBe("1.0.0");
+    expect(Date.now() - started).toBeGreaterThan(60);
+
+    const reset = context({}, {
+      fetch: (async () => { throw Object.assign(new TypeError("fetch failed"), { cause: new Error("getaddrinfo ENOTFOUND releases.test") }); }) as typeof fetch,
+    });
+    await expect(install(reset.ctx)).rejects.toThrow("fetch failed: getaddrinfo ENOTFOUND releases.test");
+  });
+
   it("gives up on a download that stops responding", async () => {
     const files = release("1.0.0");
     const hung = context({}, { limits: { idleMs: 20 }, fetch: (() => new Promise(() => {})) as typeof fetch });
     await expect(install(hung.ctx)).rejects.toThrow(/timed out/);
+
+    const stalledChecksum = context({}, {
+      limits: { idleMs: 20 },
+      fetch: (async () => new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode("ab")); } }))) as typeof fetch,
+    });
+    await expect(install(stalledChecksum.ctx)).rejects.toThrow(/sha256 timed out/);
 
     const signals: (AbortSignal | undefined)[] = [];
     const stalled = context({}, {

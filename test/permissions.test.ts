@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { brotliCompressSync } from "node:zlib";
@@ -52,7 +52,7 @@ describe.skipIf(process.platform === "win32")("file permissions", () => {
     const result = applyFixes(plan, plan.fixes.filter((f) => f.rule === "plaintext-secret"), { home });
     expect(result.failed).toEqual([]);
 
-    const secretWrites = calls.filter((c) => c.fn === "writeFileSync" && c.path.startsWith(`${secretsFile}.toolstile-`));
+    const secretWrites = calls.filter((c) => c.fn === "writeFileSync" && c.path.startsWith(`${realpathSync(secretsFile)}.toolstile-`));
     expect(secretWrites).toHaveLength(1);
     expect(secretWrites[0]!.mode).toBe(0o600);
     expect(statSync(secretsFile).mode & 0o777).toBe(0o600);
@@ -66,6 +66,28 @@ describe.skipIf(process.platform === "win32")("file permissions", () => {
     expect(backupWrites.map((c) => c.mode)).toEqual([0o600]);
     expect(statSync(copy).mode & 0o777).toBe(0o600);
     expect(readFileSync(copy, "utf8")).toBe(before);
+  });
+
+  it("keeps a symlinked secrets.env pointing at its target and backs up a config byte for byte", async () => {
+    const home = homeDir();
+    const config = join(home, ".codex", "config.toml");
+    const original = Buffer.concat([Buffer.from("# caf"), Buffer.from([0xe9]), Buffer.from(` latin-1 comment\n[mcp_servers.gh]\ncommand = "gh-mcp"\n\n[mcp_servers.gh.env]\nGITHUB_TOKEN = "${GITHUB_TOKEN}"\n`)]);
+    mkdirSync(join(home, ".codex"), { recursive: true });
+    writeFileSync(config, original, { mode: 0o600 });
+    const dotfiles = join(home, "dotfiles", "secrets.env");
+    put(dotfiles, "# mine\n", 0o600);
+    const secretsFile = join(home, ".config", "toolstile", "secrets.env");
+    mkdirSync(join(home, ".config", "toolstile"), { recursive: true });
+    symlinkSync(dotfiles, secretsFile);
+
+    const plan = await planFixes({ home, cwd: null, platform: "darwin", env: { SHELL: "/bin/zsh" }, fetch: (async () => new Response("", { status: 404 })) as typeof fetch });
+    const result = applyFixes(plan, plan.fixes.filter((f) => f.rule === "plaintext-secret"), { home });
+    expect(result.failed).toEqual([]);
+    expect(lstatSync(secretsFile).isSymbolicLink()).toBe(true);
+    expect(read(dotfiles)).toContain(`export GITHUB_TOKEN='${GITHUB_TOKEN}'`);
+    expect(statSync(dotfiles).mode & 0o777).toBe(0o600);
+    const [backup] = readdirSync(result.backups!);
+    expect(readFileSync(join(result.backups!, backup!))).toEqual(original);
   });
 
   it("downloads to a random owner-only file and makes it executable only once the checksum matches", async () => {

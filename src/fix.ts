@@ -412,14 +412,15 @@ export function applyFixes(plan: Plan, chosen: Fix[], opts: { home: string; now?
   const failed: ApplyResult["failed"] = [];
   const byFile = groupBy(chosen, (fix) => fix.file);
 
-  const texts = new Map<string, { before: string; after: string }>();
+  const texts = new Map<string, { raw: Buffer; before: string; after: string }>();
   for (const [file, fixes] of byFile) {
     const ops = fixes.flatMap((f) => f.ops).filter((op): op is Exclude<Op, { type: "chmod" }> => op.type !== "chmod");
     if (!ops.length) continue;
     try {
-      const before = readFileSync(file, "utf8");
+      const raw = readFileSync(file);
+      const before = raw.toString("utf8");
       const after = editedText(file, before, ops);
-      if (after !== before) texts.set(file, { before, after });
+      if (after !== before) texts.set(file, { raw, before, after });
     } catch (error) {
       const reason = (error as NodeJS.ErrnoException).code ? "the file could not be read" : (error as Error).message;
       for (const fix of fixes) if (fix.ops.some((op) => op.type !== "chmod")) failed.push({ fix, reason });
@@ -463,7 +464,7 @@ export function applyFixes(plan: Plan, chosen: Fix[], opts: { home: string; now?
       let name = flat;
       for (let n = 2; used.has(name); n++) name = `${flat}.${n}`;
       used.add(name);
-      atomicWrite(join(backups, name), texts.get(file)!.before, 0o600);
+      atomicWrite(join(backups, name), texts.get(file)!.raw, 0o600);
     }
     for (const [file, { before, after }] of texts) writeText(file, after, before);
   }

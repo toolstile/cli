@@ -105,6 +105,13 @@ interface Download {
   done(): void;
 }
 
+/** Node's fetch reports network failures as "fetch failed" or "terminated" with the reason in `cause`. */
+function failure(error: unknown): string {
+  const message = (error as Error)?.message ?? String(error);
+  const cause = (error as { cause?: { message?: unknown } })?.cause?.message;
+  return typeof cause === "string" && cause && cause !== message ? `${message}: ${cause}` : message;
+}
+
 async function get(ctx: ServerContext, url: string): Promise<Download> {
   const idleMs = ctx.limits?.idleMs ?? DOWNLOAD_IDLE_MS;
   const controller = new AbortController();
@@ -117,20 +124,20 @@ async function get(ctx: ServerContext, url: string): Promise<Download> {
   const done = () => clearTimeout(timer);
   const stalled = new Promise<never>((_, reject) => controller.signal.addEventListener("abort", () => reject(timeout), { once: true }));
   stalled.catch(() => {});
-  touch();
   try {
     let current = new URL(url);
     for (let hop = 0; hop < 6; hop++) {
+      touch();
       if (!secureScheme(current)) throw new ServerError(`Refusing to download from ${current.origin}: it is not HTTPS`);
       let response: Response;
       try { response = await Promise.race([ctx.fetch(current.href, { redirect: "manual", signal: controller.signal }), stalled]); }
       catch (error) {
         if (error === timeout) throw error;
-        throw new ServerError(`Could not download ${url}: ${(error as Error).message}`);
+        throw new ServerError(`Could not download ${url}: ${failure(error)}`);
       }
       const location = response.headers.get("location");
       if (response.status >= 300 && response.status < 400 && location) {
-        await response.body?.cancel();
+        void response.body?.cancel().catch(() => {});
         current = new URL(location, current);
         continue;
       }
@@ -154,12 +161,15 @@ async function checksum(ctx: ServerContext, url: string): Promise<string> {
   try { text = await Promise.race([boundedText(download.response, 4096), download.stalled]); }
   catch (error) {
     if (error instanceof ServerError) throw error;
-    throw new ServerError(`Could not download ${url}: ${(error as Error).message}`);
+    throw new ServerError(`Could not download ${url}: ${failure(error)}`);
   } finally { download.done(); }
   const expected = text.trim().split(/\s+/)[0] ?? "";
   if (!/^[a-f0-9]{64}$/.test(expected)) throw new ServerError(`${url} is not a SHA-256 checksum`);
   return expected;
 }
+
+const tooLarge = (limit: number) =>
+  new ServerError(`The download is larger than ${Math.round(limit / 1048576)} MB, so it was not installed.`);
 
 /** Hashes what passes through and fails once more than `limit` bytes have. */
 function digest(hash: ReturnType<typeof createHash>, limit: number) {
@@ -168,20 +178,22 @@ function digest(hash: ReturnType<typeof createHash>, limit: number) {
     transform(chunk: Buffer, _encoding, next) {
       size += chunk.length;
       if (size > limit)
-        return next(new ServerError(`The download unpacks to more than ${Math.round(limit / 1048576)} MB, so it was not installed.`));
+        return next(tooLarge(limit));
       hash.update(chunk);
       next(null, chunk);
     },
   });
 }
 
-function progress(ctx: ServerContext, total: number, touch: () => void) {
+/** Shows progress, restarts the idle timer, and fails once more than `limit` compressed bytes arrive. */
+function progress(ctx: ServerContext, total: number, touch: () => void, limit: number) {
   let seen = 0;
   let shown = -1;
   return new Transform({
     transform(chunk: Buffer, _encoding, next) {
       touch();
       seen += chunk.length;
+      if (seen > limit) return next(tooLarge(limit));
       const step = total ? Math.floor((seen / total) * 100) : Math.floor(seen / 1048576);
       if (ctx.stderr.isTTY && step !== shown) {
         shown = step;
@@ -215,19 +227,20 @@ export async function install(ctx: ServerContext, options: { release?: string; f
       const download = await get(ctx, `${base}/${name}.br`);
       say(ctx, `Downloading ${name} (${options.release ?? "latest"})`);
       const hash = createHash("sha256");
+      const limit = ctx.limits?.bytes ?? MAX_EXECUTABLE_BYTES;
       try {
         await pipeline(
           Readable.fromWeb(download.response.body as import("node:stream/web").ReadableStream),
-          progress(ctx, Number(download.response.headers.get("content-length")) || 0, download.touch),
+          progress(ctx, Number(download.response.headers.get("content-length")) || 0, download.touch, limit),
           createBrotliDecompress(),
-          digest(hash, ctx.limits?.bytes ?? MAX_EXECUTABLE_BYTES),
+          digest(hash, limit),
           createWriteStream(temporary, { mode: 0o600, flags: "wx" }),
           { signal: download.signal },
         );
       } catch (error) {
         if (download.signal.aborted && download.signal.reason instanceof ServerError) throw download.signal.reason;
         if (error instanceof ServerError) throw error;
-        throw new ServerError(`Could not download ${base}/${name}.br: ${(error as Error).message}`);
+        throw new ServerError(`Could not download ${base}/${name}.br: ${failure(error)}`);
       } finally { download.done(); }
       if (hash.digest("hex") !== expected)
         throw new ServerError("The download does not match its published checksum, so it was not installed. Try again.");
