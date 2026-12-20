@@ -94,13 +94,14 @@ describe.skipIf(process.platform === "win32")("toolstile server", () => {
   });
 
   it("caps what a download unpacks to, bounds the checksum file and leaves nothing behind", async () => {
-    const big = Buffer.alloc(1024 * 1024);
+    // A real executable padded with a long comment: it compresses to almost nothing but unpacks to over 1 MiB
+    const big = Buffer.concat([script("1.0.0"), Buffer.from(`#${" ".repeat(1024 * 1024)}\n`)]);
     const bomb = { "toolstile-server-linux-x64.br": brotliCompressSync(big), "toolstile-server-linux-x64.sha256": `${sha256(big)}  toolstile-server-linux-x64\n` };
     expect(bomb["toolstile-server-linux-x64.br"].length).toBeLessThan(1024);
     const { ctx } = context(bomb, { limits: { bytes: 64 * 1024 } });
     await expect(install(ctx)).rejects.toThrow(/larger than/);
     expect(readdirSync(serverHome(ctx))).toEqual([]);
-    expect(await install(context(bomb, { limits: { bytes: big.length } }).ctx).catch((e: Error) => e.message)).toMatch(/does not run on this machine/);
+    expect(await install(context(bomb, { limits: { bytes: big.length } }).ctx)).toBe("1.0.0");
 
     const padded = context({ ...release("1.0.0"), "toolstile-server-linux-x64.sha256": `${sha256(script("1.0.0"))}${" ".repeat(5000)}` });
     await expect(install(padded.ctx)).rejects.toThrow(/size limit/);
