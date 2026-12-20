@@ -1,5 +1,4 @@
-import { spawnSync } from "node:child_process";
-import { chmodSync, lstatSync, mkdirSync, statSync, symlinkSync } from "node:fs";
+import { lstatSync, mkdirSync, statSync, symlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, expect, it } from "vite-plus/test";
@@ -8,14 +7,10 @@ import { ApiError } from "../src/api.js";
 import { browserCommand, gatewayUrl, login, logout, setup, signInUrl } from "../src/commands.js";
 import { audit } from "../src/index.js";
 import { checklist } from "../src/prompt.js";
-import { runProxy } from "../src/proxy.js";
 import { loadState, saveState, statePath } from "../src/state.js";
-import { CLI, CLOUD, fakeApi, gate, makeContext, put, read, useTempDir } from "./helpers.js";
+import { CLOUD, fakeApi, gate, makeContext, proxyHarness, put, read, runCli, useTestHome } from "./helpers.js";
 
-const homeDir = useTempDir("toolstile-connect-");
-const env = () => ({ TOOLSTILE_CONFIG_DIR: join(homeDir(), "cfg") });
-const opts = () => ({ home: homeDir(), env: env() });
-const target = (client: string) => targets({ home: homeDir(), platform: "linux", env: {} }).find((t) => t.client === client)!;
+const { homeDir, opts, target } = useTestHome("toolstile-connect-");
 const cmd = (client: Parameters<typeof proxyCommand>[0]) => proxyCommand(client, "0.2.0", "linux");
 const saved = (server = CLOUD) => loadState(opts()).servers[server];
 
@@ -193,8 +188,7 @@ describe("auth, setup and stdio proxy", () => {
     await expect(setup(makeContext(homeDir(), denied.api, { TOOLSTILE_CONFIG_DIR: join(homeDir(), "cfg-denied") }).ctx, { enable: "cursor" })).rejects.toThrow("Sign-in was denied");
 
     // CLI flag parsing for mcp setup
-    const { TOOLSTILE_URL: _, TOOLSTILE_SERVER: __, ...inherited } = process.env;
-    const cliRun = (...args: string[]) => spawnSync(process.execPath, [CLI, "mcp", "setup", ...args], { env: { ...inherited, TOOLSTILE_CONFIG_DIR: join(homeDir(), "cfg-cli"), HOME: homeDir() }, encoding: "utf8" });
+    const cliRun = (...args: string[]) => runCli(homeDir(), ["mcp", "setup", ...args], { TOOLSTILE_CONFIG_DIR: join(homeDir(), "cfg-cli") });
     expect(cliRun("--enable=cursor", "--server=http://127.0.0.1:9", "--no-browser").stderr).toContain("Could not reach http://127.0.0.1:9");
     expect(cliRun("--server").stderr).toContain("--server needs a value");
     expect(cliRun("--server", "http://example.com").stderr).toContain("--server must use https://");
@@ -202,20 +196,15 @@ describe("auth, setup and stdio proxy", () => {
 
   it("relays JSON/SSE, recovers 404 sessions and answers dropped or revoked requests", async () => {
     async function run(responses: (() => Response)[], lines: string[]) {
-      const input = new PassThrough(), output = new PassThrough();
-      const written: unknown[] = [], reqs: RequestInit[] = [];
-      output.on("data", (c: Buffer) => { for (const l of c.toString().split("\n").filter(Boolean)) written.push(JSON.parse(l)); });
-      const done = runProxy({
-        endpoint: "https://t.test/mcp", token: "ts_agent", input, output, log: () => {},
-        fetch: async (_u, init) => {
-          if (init?.method === "GET") return new Response(null, { status: 405 });
-          reqs.push(init ?? {});
-          return responses.shift()?.() ?? new Response(null, { status: 405 });
-        },
+      const reqs: RequestInit[] = [];
+      const p = proxyHarness(async (_u, init) => {
+        if (init?.method === "GET") return new Response(null, { status: 405 });
+        reqs.push(init ?? {});
+        return responses.shift()?.() ?? new Response(null, { status: 405 });
       });
-      input.end(lines.join("\n") + "\n");
-      await done;
-      return { written, reqs };
+      p.input.end(lines.join("\n") + "\n");
+      await p.done;
+      return { written: p.messages(), reqs };
     }
     const init = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
     const list = JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" });

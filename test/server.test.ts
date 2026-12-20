@@ -1,13 +1,14 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { brotliCompressSync } from "node:zlib";
 import { describe, expect, it } from "vite-plus/test";
+import { shellQuote } from "../src/checks.js";
 import { style } from "../src/report.js";
 import {
   dataDir, downloadBase, executablePath, install, isLoopbackOrigin,
-  type ServerContext, ServerError, serverHome, shellQuote, split, start, uninstall, upgrade,
+  type ServerContext, ServerError, serverHome, split, start, uninstall, upgrade,
 } from "../src/server.js";
 import { put, useTempDir } from "./helpers.js";
 
@@ -22,7 +23,7 @@ function context(files: Record<string, Buffer | string> = {}, overrides: Partial
   stderr.on("data", (c) => (err += c));
   const ctx: ServerContext = {
     home: homeDir(), env: { TOOLSTILE_SERVER_DOWNLOAD_URL: "https://releases.test/v1" },
-    platform: "linux", arch: "x64", stdout: new PassThrough(), stderr, style: style(false),
+    platform: "linux", arch: "x64", stderr, style: style(false),
     fetch: (async (url: string) => {
       requests.push(url);
       const file = files[url.replace("https://releases.test/v1/", "")];
@@ -45,9 +46,8 @@ describe.skipIf(process.platform === "win32")("toolstile server", () => {
     const { ctx } = context();
     expect(serverHome(ctx)).toBe(join(home, ".local", "share", "toolstile-server"));
     expect(serverHome({ home, env: { XDG_DATA_HOME: join(home, "xdg") } })).toBe(join(home, "xdg", "toolstile-server"));
-    expect(dataDir(ctx, [])).toBe(join(home, ".local", "share", "toolstile"));
-    expect(dataDir(ctx, ["start", "--data-dir", "/srv/b"])).toBe("/srv/b");
-    expect(dataDir(ctx, ["--data-dir=/srv/c"])).toBe("/srv/c");
+    expect(dataDir(ctx)).toBe(join(home, ".local", "share", "toolstile"));
+    expect(dataDir(ctx, "/srv/b")).toBe("/srv/b");
     expect(downloadBase({ env: {} })).toBe("https://github.com/toolstile/toolstile/releases/latest/download");
     expect(downloadBase({ env: {} }, "v1.2.0")).toBe("https://github.com/toolstile/toolstile/releases/download/v1.2.0");
     expect(downloadBase({ env: { TOOLSTILE_SERVER_DOWNLOAD_URL: "http://127.0.0.1:9000/" } })).toBe("http://127.0.0.1:9000");

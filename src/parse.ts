@@ -18,7 +18,12 @@ function lineColumn(text: string, offset: number): { line: number; column: numbe
   return { line: before.split("\n").length, column: offset - before.lastIndexOf("\n") };
 }
 
-export function parseJsonc(text: string): unknown {
+export const isObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
+export const jsonIndent = (text: string) => text.match(/\n([ \t]+)"/)?.[1] ?? "  ";
+
+function parseJsonc(text: string): unknown {
   const errors: ParseError[] = [];
   const data: unknown = parseJsoncRaw(text, errors, { allowTrailingComma: true });
   if (errors.length) {

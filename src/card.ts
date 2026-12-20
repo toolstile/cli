@@ -21,10 +21,10 @@ export function renderCard(r: AuditResult): string {
   const font = "'IBM Plex Sans', 'Inter', 'Helvetica Neue', Arial, sans-serif";
   const mono = "'IBM Plex Mono', 'SFMono-Regular', Menlo, Consolas, monospace";
   const stats: [number, string][] = [
-    [c.secrets, c.secrets === 1 ? "plaintext secret" : "plaintext secrets"],
+    [c.secrets, plural(c.secrets, "plaintext secret", false)],
     [c.high, "high-risk issues"],
-    [r.servers, r.servers === 1 ? "MCP server" : "MCP servers"],
-    [r.clients.length, r.clients.length === 1 ? "AI client" : "AI clients"],
+    [r.servers, plural(r.servers, "MCP server", false)],
+    [r.clients.length, plural(r.clients.length, "AI client", false)],
   ];
   const statSvg = stats.map(([v, label], i) => `
   <g transform="translate(${560 + (i % 2) * 300}, ${250 + Math.floor(i / 2) * 150})">

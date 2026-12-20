@@ -5,11 +5,13 @@ import { resolve } from "node:path";
 import { createApi } from "./api.js";
 import { renderCard, shareText, shareUrl } from "./card.js";
 import { SEVERITY_ORDER } from "./checks.js";
-import { type Context, login, logout, proxy, setup, status, UserError, whoami } from "./commands.js";
+import { type Context, login, logout, proxy, setup, status, whoami } from "./commands.js";
 import { runFix } from "./fix.js";
+import { parseOptions } from "./flags.js";
 import { audit } from "./index.js";
 import { redact, renderJson, renderReport, style } from "./report.js";
 import { install, passthrough, ServerError, split, start, uninstall, upgrade, type ServerContext } from "./server.js";
+import { UserError } from "./servers.js";
 import type { Severity } from "./types.js";
 
 const HELP = `toolstile: audit your MCP configs and connect your agents to Toolstile
@@ -189,42 +191,30 @@ interface Args {
 }
 
 function parseArgs(argv: string[]): Args | "help" | "version" {
-  const args: Args = { fix: false, yes: false, dryRun: false, json: false, redact: false, card: null, project: process.cwd(), failOn: null };
   const rest = argv[0] === "audit" ? argv.slice(1) : argv;
-  for (let i = 0; i < rest.length; i++) {
-    const a = rest[i]!;
-    const eq = a.startsWith("--") ? a.indexOf("=") : -1;
-    const [flag, inline] = eq === -1 ? [a, undefined] : [a.slice(0, eq), a.slice(eq + 1)];
-    const value = () => {
-      const v = inline ?? rest[++i];
-      if (v === undefined || v.startsWith("-")) throw new Error(`${flag} needs a value`);
-      return v;
-    };
-    switch (flag) {
-      case "-h": case "--help": case "help": return "help";
-      case "-v": case "--version": return "version";
-      case "--fix": args.fix = true; break;
-      case "--yes": case "-y": args.yes = true; break;
-      case "--dry-run": args.dryRun = true; break;
-      case "--json": args.json = true; break;
-      case "--redact": args.redact = true; break;
-      case "--no-project": args.project = null; break;
-      case "--project": args.project = resolve(value()); break;
-      case "--card": {
-        const next = inline ?? rest[i + 1];
-        if (next !== undefined && !next.startsWith("-")) { args.card = next; if (inline === undefined) i++; }
-        else args.card = "toolstile-audit.png";
-        break;
-      }
-      case "--fail-on": {
-        const v = value();
-        if (v !== "high" && v !== "medium" && v !== "low") throw new Error("--fail-on must be high, medium or low");
-        args.failOn = v;
-        break;
-      }
-      default: throw new Error(`Unknown option: ${a}`);
-    }
-  }
+  if (rest.includes("-h") || rest.includes("--help") || rest.includes("help")) return "help";
+  if (rest.includes("-v") || rest.includes("--version")) return "version";
+  const { values } = parseOptions(rest, {
+    valued: ["project", "fail-on"],
+    booleans: ["fix", "yes", "dry-run", "json", "redact", "no-project"],
+    optional: ["card"],
+    aliases: { "-y": "--yes" },
+    allowEmpty: true,
+    allowBooleanValue: true,
+  });
+  const failOn = str(values, "fail-on") ?? null;
+  if (failOn !== null && failOn !== "high" && failOn !== "medium" && failOn !== "low")
+    throw new Error("--fail-on must be high, medium or low");
+  const args: Args = {
+    fix: values.fix === true,
+    yes: values.yes === true,
+    dryRun: values["dry-run"] === true,
+    json: values.json === true,
+    redact: values.redact === true,
+    card: values.card === true ? "toolstile-audit.png" : (str(values, "card") ?? null),
+    project: values["no-project"] ? null : resolve(str(values, "project") ?? process.cwd()),
+    failOn,
+  };
   if ((args.yes || args.dryRun) && !args.fix) throw new Error(`${args.yes ? "--yes" : "--dry-run"} only works with --fix`);
   if (args.fix && (args.json || args.card || args.redact || args.failOn))
     throw new Error("--fix cannot be combined with --json, --card, --redact or --fail-on");
@@ -245,24 +235,6 @@ async function writeCard(path: string, svg: string): Promise<string> {
 }
 
 type Flags = Record<string, string | true>;
-
-function parseFlags(argv: string[], valued: string[], booleans: string[]): Flags | "help" {
-  const flags: Flags = {};
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i]!;
-    if (a === "-h" || a === "--help") return "help";
-    const eq = a.indexOf("=");
-    const name = a.startsWith("--") ? (eq === -1 ? a.slice(2) : a.slice(2, eq)) : "";
-    if (valued.includes(name)) {
-      const v = eq === -1 ? argv[++i] : a.slice(eq + 1);
-      if (v === undefined || v.startsWith("-")) throw new UserError(`--${name} needs a value`);
-      flags[name] = v;
-    } else if (booleans.includes(name) && eq === -1) flags[name] = true;
-    else throw new UserError(`Unknown option: ${a}`);
-  }
-  return flags;
-}
-
 const str = (flags: Flags, name: string) => (typeof flags[name] === "string" ? (flags[name] as string) : undefined);
 
 const ACTIONS: Record<string, { group: "auth" | "mcp"; valued: string[]; booleans: string[]; run: (ctx: Context, f: Flags) => Promise<number> | number }> = {
@@ -294,9 +266,9 @@ async function command(argv: string[]): Promise<number> {
     style: style(action !== "proxy" && useColor(process.stdout)),
   };
   try {
-    const flags = parseFlags(rest, spec.valued, spec.booleans);
-    if (flags === "help") { process.stdout.write(help); return 0; }
-    return await spec.run(ctx, flags);
+    if (rest.includes("-h") || rest.includes("--help")) { process.stdout.write(help); return 0; }
+    const { values } = parseOptions(rest, { valued: spec.valued, booleans: spec.booleans, allowEmpty: true, error: (m) => new UserError(m) });
+    return await spec.run(ctx, values);
   } catch (error) {
     if (error instanceof UserError || (error as Error).name === "ApiError") {
       process.stderr.write(`toolstile: ${(error as Error).message}\n`);
@@ -315,7 +287,7 @@ async function server(argv: string[]): Promise<number> {
   }
   const ctx: ServerContext = {
     home: homedir(), env: process.env, platform: process.platform, arch: process.arch,
-    fetch: (...args) => fetch(...args), stdout: process.stdout, stderr: process.stderr, style: style(useColor(process.stderr)),
+    fetch: (...args) => fetch(...args), stderr: process.stderr, style: style(useColor(process.stderr)),
   };
   try {
     if (action === "start") return await start(ctx, rest);

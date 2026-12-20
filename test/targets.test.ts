@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { mkdirSync, statSync } from "node:fs";
 import { createServer } from "node:http";
@@ -6,17 +5,14 @@ import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { readEntry, targets } from "../src/agents.js";
-import { type Context, login, logout, normalizeServer, proxy, setup, status, whoami } from "../src/commands.js";
-import { chooseServer, DEFAULT_LOCAL_SERVER, localDataDir, localServer } from "../src/servers.js";
+import { readEntry } from "../src/agents.js";
+import { type Context, login, logout, proxy, setup, status, whoami } from "../src/commands.js";
+import { chooseServer, DEFAULT_LOCAL_SERVER, localDataDir, localServer, normalizeServer } from "../src/servers.js";
 import { loadState, saveState, statePath } from "../src/state.js";
-import { CLI, CLOUD, fakeServer, type FakeServer, LOCAL, makeContext, network, put, read, terminal, useTempDir } from "./helpers.js";
+import { CLOUD, fakeServer, type FakeServer, LOCAL, makeContext, network, put, read, runCli, terminal, useTestHome } from "./helpers.js";
 
 const SECRET = "FAKE-SECRET-do-not-print";
-const homeDir = useTempDir("toolstile-targets-");
-const env = (extra: Record<string, string> = {}) => ({ TOOLSTILE_CONFIG_DIR: join(homeDir(), "cfg"), ...extra });
-const opts = () => ({ home: homeDir(), env: env() });
-const target = (client: string) => targets({ home: homeDir(), platform: "linux", env: {} }).find((t) => t.client === client)!;
+const { homeDir, env, opts, target } = useTestHome("toolstile-targets-");
 const signOuts = (s: FakeServer) => s.requests.filter((r) => r.url.pathname === "/api/cli/sign-out").map((r) => r.auth);
 
 describe("state migration and server selection", () => {
@@ -100,9 +96,7 @@ describe("--local", () => {
 
   it("handles --local, whoami, status and flag conflicts on the CLI", () => {
     const dataEnv = instance({ origin: "http://127.0.0.1:9", authSecret: SECRET });
-    const { TOOLSTILE_URL: _, TOOLSTILE_SERVER: __, ...inherited } = process.env;
-    const run = (...args: string[]) =>
-      spawnSync(process.execPath, [CLI, ...args], { env: { ...inherited, ...env(dataEnv), HOME: homeDir() }, encoding: "utf8" });
+    const run = (...args: string[]) => runCli(homeDir(), args, env(dataEnv));
     const r = run("mcp", "setup", "--local", "--enable", "cursor", "--no-browser");
     expect(r.status).toBe(1);
     expect(r.stderr).toContain("Could not reach http://127.0.0.1:9");

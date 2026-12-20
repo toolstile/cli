@@ -2,13 +2,13 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, statSync 
 import { basename, dirname, join } from "node:path";
 import { applyEdits, modify } from "jsonc-parser";
 import { stringify as stringifyToml } from "smol-toml";
-import { updateText, withoutTomlTable, writeText } from "./agents.js";
-import { insecureHttpUrl, isPinned, packageOf, posixQuote, type Secret, secretsOf, serverLabel, SEVERITY_ORDER, shellPath, words } from "./checks.js";
-import { fileText } from "./file-lock.js";
+import { withoutTomlTable } from "./agents.js";
+import { groupBy, insecureHttpUrl, isPinned, packageOf, posixQuote, type Secret, secretsOf, serverLabel, SEVERITY_ORDER, shellPath, words } from "./checks.js";
+import { fileText, updateText, writeText } from "./file-lock.js";
 import { audit, auditDiscovery } from "./index.js";
-import { parseConfig } from "./parse.js";
+import { isObject, jsonIndent, parseConfig } from "./parse.js";
 import { checklist, type PromptInput, type PromptOutput } from "./prompt.js";
-import { plural, type Style, tildify, wrap } from "./report.js";
+import { layout, plural, type Style, tildify } from "./report.js";
 import { argKeys, CLIENT_NAMES, discover, type Discovery, pointerJoin, type ScanOptions } from "./sources.js";
 import { stateDir } from "./state.js";
 import type { ClientId, ServerEntry, Severity } from "./types.js";
@@ -22,7 +22,7 @@ type Op =
   | { type: "append"; file: string; path: Key[]; value: string }
   | { type: "chmod"; file: string; mode: number };
 
-export interface Fix {
+interface Fix {
   rule: string;
   severity: Severity;
   label: string;
@@ -33,19 +33,19 @@ export interface Fix {
   secrets: { name: string; value: string }[];
 }
 
-export interface Change {
+interface Change {
   where: string;
   from: string;
   to: string;
 }
 
-export interface ManualFix {
+interface ManualFix {
   severity: Severity;
   subject: string;
   reason: string;
 }
 
-export interface Plan {
+interface Plan {
   fixes: Fix[];
   manual: ManualFix[];
   secretsFile: string;
@@ -53,7 +53,7 @@ export interface Plan {
   lookedUp: number;
 }
 
-export interface PlanOptions extends ScanOptions {
+interface PlanOptions extends ScanOptions {
   fetch?: typeof fetch;
 }
 
@@ -71,12 +71,11 @@ const envName = (text: string) => {
   return /^[0-9]/.test(name) ? `_${name}` : name || "SECRET";
 };
 
-export const secretsPath = (opts: { home: string; env: Record<string, string | undefined>; platform: NodeJS.Platform }) =>
+const secretsPath = (opts: { home: string; env: Record<string, string | undefined>; platform: NodeJS.Platform }) =>
   join(stateDir(opts), "secrets.env");
 
-function readSecrets(path: string): Map<string, string> {
+function parseSecrets(text: string | null): Map<string, string> {
   const out = new Map<string, string>();
-  const text = fileText(path);
   if (!text) return out;
   for (const line of text.split("\n")) {
     const m = /^export ([A-Za-z_][A-Za-z0-9_]*)='(.*)'$/.exec(line);
@@ -85,7 +84,7 @@ function readSecrets(path: string): Map<string, string> {
   return out;
 }
 
-export function profileFor(opts: PlanOptions, secretsFile: string): Plan["profile"] {
+function profileFor(opts: PlanOptions, secretsFile: string): Plan["profile"] {
   if (opts.platform === "win32") return null;
   const shell = basename(opts.env.SHELL ?? "");
   const file = shellPath(secretsFile, opts.home);
@@ -216,7 +215,7 @@ async function currentVersion(fetcher: typeof fetch, registry: "npm" | "pypi", n
   } catch { return null; }
 }
 
-async function pinPackage(s: ServerEntry, fetcher: typeof fetch): Promise<{ fix: Fix; looked: boolean } | string | null> {
+async function pinPackage(s: ServerEntry, fetcher: typeof fetch): Promise<Fix | string | null> {
   const pkg = packageOf(s);
   if (!pkg || isPinned(pkg)) return null;
   const w = words(s).list;
@@ -232,17 +231,14 @@ async function pinPackage(s: ServerEntry, fetcher: typeof fetch): Promise<{ fix:
   const before = s.args[pkg.argIndex]!;
   const keys = argKeys(s, pkg.argIndex);
   return {
-    looked: true,
-    fix: {
-      rule: "unpinned-package",
-      severity: "medium",
-      label: `${serverLabel(s)}: pin ${pkg.name} to ${version}`,
-      file: s.file,
-      changes: [{ where: keys.reduce(pointerJoin, s.pointer), from: `"${before}"`, to: `"${spec}"` }],
-      checked: true,
-      ops: [{ type: "set", file: s.file, path: [...s.path, keys[0]!, Number(keys[1])], value: spec, was: before }],
-      secrets: [],
-    },
+    rule: "unpinned-package",
+    severity: "medium",
+    label: `${serverLabel(s)}: pin ${pkg.name} to ${version}`,
+    file: s.file,
+    changes: [{ where: keys.reduce(pointerJoin, s.pointer), from: `"${before}"`, to: `"${spec}"` }],
+    checked: true,
+    ops: [{ type: "set", file: s.file, path: [...s.path, keys[0]!, Number(keys[1])], value: spec, was: before }],
+    secrets: [],
   };
 }
 
@@ -252,7 +248,7 @@ export async function planFixes(opts: PlanOptions, discovery?: Discovery): Promi
   const manual: ManualFix[] = [];
   const secretsFile = secretsPath(opts);
   const profile = profileFor(opts, secretsFile);
-  const saved = readSecrets(secretsFile);
+  const saved = parseSecrets(fileText(secretsFile));
   const fish = profile?.path.endsWith(".fish") ?? false;
   const names = new Names(saved, opts.env);
   const secretFiles = new Set<string>();
@@ -310,7 +306,7 @@ export async function planFixes(opts: PlanOptions, discovery?: Discovery): Promi
   pins.forEach((pin, i) => {
     if (pin === null) return;
     if (typeof pin === "string") manual.push({ severity: "medium", subject: `${serverLabel(d.servers[i]!)} unpinned package`, reason: pin });
-    else { lookedUp++; fixes.push(pin.fix); }
+    else { lookedUp++; fixes.push(pin); }
   });
 
   for (const a of d.approvals) {
@@ -334,8 +330,8 @@ export async function planFixes(opts: PlanOptions, discovery?: Discovery): Promi
 
 const canonical = (value: unknown) =>
   JSON.stringify(value, (_key, v: unknown) =>
-    v && typeof v === "object" && !Array.isArray(v)
-      ? Object.fromEntries(Object.entries(v as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+    isObject(v)
+      ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
       : v,
   );
 
@@ -376,12 +372,12 @@ function editedText(file: string, text: string, ops: Exclude<Op, { type: "chmod"
     for (const name of new Set(ops.map((op) => String(op.path[1])))) {
       const server = servers[name] as Record<string, unknown>;
       for (const [key, value] of Object.entries(server))
-        if (value && typeof value === "object" && !Array.isArray(value) && !(value instanceof Date) && !Object.keys(value).length)
+        if (isObject(value) && !(value instanceof Date) && !Object.keys(value).length)
           delete server[key];
       body = withoutTomlTable(body, name, stringifyToml({ mcp_servers: { [name]: server } }));
     }
   } else {
-    const indent = body.match(/\n([ \t]+)"/)?.[1] ?? "  ";
+    const indent = jsonIndent(body);
     const formattingOptions = { insertSpaces: !indent.includes("\t"), tabSize: indent.includes("\t") ? 1 : indent.length };
     for (const op of ops) {
       let path = op.path;
@@ -404,7 +400,7 @@ function editedText(file: string, text: string, ops: Exclude<Op, { type: "chmod"
   return bom + body;
 }
 
-export interface ApplyResult {
+interface ApplyResult {
   applied: Fix[];
   failed: { fix: Fix; reason: string }[];
   backups: string | null;
@@ -413,8 +409,7 @@ export interface ApplyResult {
 
 export function applyFixes(plan: Plan, chosen: Fix[], opts: { home: string; now?: Date }): ApplyResult {
   const failed: ApplyResult["failed"] = [];
-  const byFile = new Map<string, Fix[]>();
-  for (const fix of chosen) byFile.set(fix.file, [...(byFile.get(fix.file) ?? []), fix]);
+  const byFile = groupBy(chosen, (fix) => fix.file);
 
   const texts = new Map<string, { before: string; after: string }>();
   for (const [file, fixes] of byFile) {
@@ -436,7 +431,7 @@ export function applyFixes(plan: Plan, chosen: Fix[], opts: { home: string; now?
   if (secrets.length) {
     mkdirSync(dirname(plan.secretsFile), { recursive: true, mode: 0o700 });
     updateText(plan.secretsFile, (current) => {
-      const stored = readSecrets(plan.secretsFile);
+      const stored = parseSecrets(current);
       let text = current ?? "# MCP server secrets moved out of agent configs by toolstile audit --fix.\n# Only your user can read this file. Loaded by your shell; see the line in your shell profile.\n";
       for (const { name, value } of secrets) {
         if (stored.get(name) === value) continue;
@@ -449,13 +444,12 @@ export function applyFixes(plan: Plan, chosen: Fix[], opts: { home: string; now?
     chmodSync(plan.secretsFile, 0o600);
     if (plan.profile) {
       const mode = existsSync(plan.profile.path) ? statSync(plan.profile.path).mode & 0o777 : 0o644;
-      updateText(plan.profile.path, (current) => {
+      profileAdded = updateText(plan.profile.path, (current) => {
         const profile = current ?? "";
-        if (profile.includes(shellPath(plan.secretsFile, opts.home)) || profile.includes(plan.secretsFile)) return profile;
-        profileAdded = true;
+        if (profile.includes(shellPath(plan.secretsFile, opts.home)) || profile.includes(plan.secretsFile)) return null;
         return `${profile}${profile && !profile.endsWith("\n") ? "\n" : ""}\n${plan.profile!.line}\n`;
       });
-      chmodSync(plan.profile.path, mode);
+      if (profileAdded) chmodSync(plan.profile.path, mode);
     }
   }
 
@@ -479,7 +473,7 @@ export function applyFixes(plan: Plan, chosen: Fix[], opts: { home: string; now?
   return { applied: ok, failed, backups, profileAdded };
 }
 
-export interface FixRun extends PlanOptions {
+interface FixRun extends PlanOptions {
   stdin: PromptInput;
   stdout: PromptOutput;
   style: Style;
@@ -489,9 +483,8 @@ export interface FixRun extends PlanOptions {
 
 export async function runFix(o: FixRun): Promise<number> {
   const s = o.style;
-  const width = Math.max(40, Math.min(o.stdout.columns || 80, 100) - 1);
+  const { width, para } = layout(o.stdout.columns);
   const out = (text = "") => o.stdout.write(`${text}\n`);
-  const para = (text: string, indent: string) => indent + wrap(text, width - indent.length, indent);
   out();
   out(`${s.bold("toolstile audit --fix")} ${s.dim("· nothing changes until you confirm")}`);
   out();

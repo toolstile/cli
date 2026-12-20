@@ -1,16 +1,18 @@
+import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PassThrough, type Writable } from "node:stream";
 import { afterEach, beforeEach } from "vite-plus/test";
-import { type Api, ApiError, createApi } from "../src/api.js";
+import { targets } from "../src/agents.js";
+import { type Api, createApi } from "../src/api.js";
 import type { Context } from "../src/commands.js";
 import { runProxy } from "../src/proxy.js";
 import { style } from "../src/report.js";
 
 export const CLOUD = "https://app.toolstile.com";
 export const LOCAL = "http://127.0.0.1:4310";
-export const CLI = join(import.meta.dirname, "..", "dist", "cli.js");
+const CLI = join(import.meta.dirname, "..", "dist", "cli.js");
 export const GITHUB_TOKEN = "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8";
 export const API_KEY = "Bearer " + "q8W7e6R5t4Y3u2I1o0P9a8S7d6F5";
 export const OPENAI_KEY = "sk-proj-" + "Zx9Yw8Vu7Ts6Rq5Po4Nm3Lk2Ji1Hg0Fe";
@@ -30,6 +32,22 @@ export function useTempDir(prefix: string) {
   beforeEach(() => { dir = mkdtempSync(join(tmpdir(), prefix)); });
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
   return () => dir;
+}
+
+export function useTestHome(prefix: string) {
+  const homeDir = useTempDir(prefix);
+  const env = (extra: Record<string, string> = {}) => ({ TOOLSTILE_CONFIG_DIR: join(homeDir(), "cfg"), ...extra });
+  const opts = () => ({ home: homeDir(), env: env() });
+  const target = (client: string) => targets({ home: homeDir(), platform: "linux", env: {} }).find((t) => t.client === client)!;
+  return { homeDir, env, opts, target };
+}
+
+export function runCli(home: string, args: string[], extraEnv: Record<string, string> = {}) {
+  const { TOOLSTILE_URL: _, TOOLSTILE_SERVER: __, ...inherited } = process.env;
+  return spawnSync(process.execPath, [CLI, ...args], {
+    env: { ...inherited, HOME: home, USERPROFILE: home, NO_COLOR: "1", ...extraEnv },
+    encoding: "utf8",
+  });
 }
 
 export function gate() {
@@ -55,8 +73,13 @@ export function proxyHarness(fetcher: typeof fetch, output: Writable = new PassT
 
 export interface Recorded { method: string; url: URL; body: Record<string, unknown> | undefined; auth: string | undefined; }
 
-export function fakeServer(origin: string, options: { edition?: "cloud" | "self-hosted"; email?: string; mcpUrl?: string } = {}) {
+export function fakeServer(
+  origin: string,
+  options: { edition?: "cloud" | "self-hosted"; email?: string; mcpUrl?: string; requireSession?: boolean; idPrefix?: string } = {},
+) {
   const selfHosted = options.edition === "self-hosted";
+  const requireSession = options.requireSession ?? true;
+  const idPrefix = options.idPrefix ?? "agent-";
   const requests: Recorded[] = [];
   const agents = new Map<string, string>();
   const host = new URL(origin).host;
@@ -71,7 +94,7 @@ export function fakeServer(origin: string, options: { edition?: "cloud" | "self-
     if (path === "/api/auth/device/code")
       return Response.json({ device_code: "dc", user_code: "ABCDEFGH", verification_uri: `${origin}${page}`, verification_uri_complete: `${origin}${page}?user_code=ABCDEFGH`, expires_in: 600, interval: 1 });
     if (path === "/api/auth/device/token") { session = `session-${host}-${++issued}`; return Response.json({ access_token: session, expires_in: 3600 }); }
-    if (!session || auth !== `Bearer ${session}`) return Response.json({ message: "Unauthorized" }, { status: 401 });
+    if (requireSession && (!session || auth !== `Bearer ${session}`)) return Response.json({ message: "Unauthorized" }, { status: 401 });
     const workspaceId = url.searchParams.get("workspaceId") ?? body?.workspaceId;
     if (path.startsWith("/api/cli/") && path !== "/api/cli/account" && path !== "/api/cli/sign-out") {
       if (selfHosted && workspaceId != null) return Response.json({ message: "No workspaces here" }, { status: 400 });
@@ -87,7 +110,7 @@ export function fakeServer(origin: string, options: { edition?: "cloud" | "self-
     if (path === "/api/cli/device") return Response.json({ id: body?.id ?? `device-${host}`, label: body?.label });
     if (path === "/api/cli/agents" && method === "GET") return Response.json({ agents: [...agents].map(([id, label]) => ({ id, label })) });
     if (path === "/api/cli/agents" && method === "POST") {
-      const id = `agent-${++next}`;
+      const id = `${idPrefix}${++next}`;
       agents.set(id, String(body?.label));
       return Response.json({ id, label: body?.label, token: `token-${host}-${id}` });
     }
@@ -111,36 +134,19 @@ export const network = (...servers: FakeServer[]): typeof fetch =>
   }) as typeof fetch;
 
 export function fakeApi(overrides: Partial<Api> = {}) {
+  const srv = fakeServer(CLOUD, { email: "me@test.invalid", requireSession: false, idPrefix: "a" });
+  const base = createApi(CLOUD, network(srv));
   const calls: string[] = [];
-  let next = 0;
-  const agents = new Map<string, string>();
   const api: Api = {
-    deviceCode: async () => ({
-      device_code: "dc", user_code: "ABCDEFGH",
-      verification_uri: `${CLOUD}/device`, verification_uri_complete: `${CLOUD}/device?user_code=ABCDEFGH`,
-      expires_in: 600, interval: 5,
-    }),
+    ...base,
     deviceToken: async () => ({ access_token: "session", expires_in: 1 }),
-    account: async () => ({
-      email: "me@test.invalid", name: "Me", expiresAt: "2030-01-01T00:00:00.000Z",
-      workspaces: [{ id: "w1", slug: "personal", name: "Personal", personal: true }],
-    }),
-    signOut: async () => { calls.push("signOut"); },
-    device: async (_t, input) => { calls.push(`device:${input.label}`); return { id: input.id ?? "d1", label: input.label }; },
-    agents: async () => ({ agents: [...agents].map(([id, label]) => ({ id, label })) }),
-    addAgent: async (_t, input) => {
-      const id = `a${++next}`;
-      agents.set(id, input.label);
-      calls.push(`add:${input.label}`);
-      return { id, label: input.label, token: `ts_${id}` };
-    },
-    removeAgent: async (_t, _w, id) => {
-      if (!agents.delete(id)) throw new ApiError(404, "Agent not found");
-      calls.push(`remove:${id}`);
-    },
+    signOut: async (t) => { await base.signOut(t); calls.push("signOut"); },
+    device: async (t, input) => { calls.push(`device:${input.label}`); return base.device(t, input); },
+    addAgent: async (t, input) => { const r = await base.addAgent(t, input); calls.push(`add:${input.label}`); return r; },
+    removeAgent: async (t, w, id) => { await base.removeAgent(t, w, id); calls.push(`remove:${id}`); },
     ...overrides,
   };
-  return { api, calls, agents };
+  return { api, calls, agents: srv.agents };
 }
 
 export function makeContext(home: string, apiOrFetch: Api | typeof fetch, extraEnv: Record<string, string> = {}) {

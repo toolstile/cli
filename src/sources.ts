@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { ConfigParseError, parseConfig } from "./parse.js";
+import { ConfigParseError, isObject, parseConfig } from "./parse.js";
 import type { ApprovalSetting, ClientId, ConfigFile, ServerEntry } from "./types.js";
 
 export interface ScanOptions {
@@ -13,7 +13,7 @@ export interface ScanOptions {
 type Kind = "mcp" | "claude-json" | "claude-settings" | "toml" | "opencode" | "vscode-settings" | "vscode-mcp";
 export type TargetFormat = "mcpServers" | "vscode" | "toml" | "opencode";
 
-export interface UserTarget {
+interface UserTarget {
   client: ClientId;
   path: string;
   format: TargetFormat;
@@ -37,16 +37,16 @@ export const CLIENT_NAMES: Record<ClientId, string> = {
   antigravity: "Antigravity",
 };
 
-export function appData({ home, platform, env }: Omit<ScanOptions, "cwd">): string {
+function appData({ home, platform, env }: Omit<ScanOptions, "cwd">): string {
   if (platform === "darwin") return join(home, "Library", "Application Support");
   if (platform === "win32") return env.APPDATA ?? join(home, "AppData", "Roaming");
   return env.XDG_CONFIG_HOME ?? join(home, ".config");
 }
 
-export const devinDir = (opts: Omit<ScanOptions, "cwd">) =>
+const devinDir = (opts: Omit<ScanOptions, "cwd">) =>
   opts.platform === "win32" ? join(appData(opts), "devin") : join(opts.home, ".config", "devin");
 
-export const opencodeDir = ({ home, env }: Omit<ScanOptions, "cwd">) =>
+const opencodeDir = ({ home, env }: Omit<ScanOptions, "cwd">) =>
   join(env.XDG_CONFIG_HOME ?? join(home, ".config"), "opencode");
 
 const CLINE_SETTINGS = ["globalStorage", "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json"];
@@ -127,7 +127,6 @@ function candidates(opts: ScanOptions): { client: ClientId; path: string; kind: 
   return list.filter((c) => (seen.has(c.path) ? false : (seen.add(c.path), true)));
 }
 
-const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const str = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
 const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
 function stringRecord(v: unknown): Record<string, string> {

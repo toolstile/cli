@@ -36,10 +36,10 @@ const PLACEHOLDER =
   /^(<.*>|\{.*\}|\[.*\]|x{4,}|\*{3,}|\.{3,}|your[-_ ].*|change[-_ ]?me|todo|placeholder|example|redacted|none|null|undefined|true|false|test|secret|token)$/i;
 const URL_SECRET_PARAM = /^(token|access_token|api[_-]?key|apikey|key|secret|auth|password|pat|sig|signature)$/i;
 
-export const isReference = (value: string) =>
+const isReference = (value: string) =>
   /^(Bearer\s+|Basic\s+|token\s+)?(\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%|\{env:[^}]+\})$/.test(value.trim());
 
-export function matchPattern(value: string): string | null {
+function matchPattern(value: string): string | null {
   for (const [re, label] of PATTERNS) if (re.test(value)) return label;
   return null;
 }

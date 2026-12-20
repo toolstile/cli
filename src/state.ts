@@ -1,10 +1,10 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { atomicWrite, fileText, withFileLock } from "./file-lock.js";
+import { isObject } from "./parse.js";
 import { DEFAULT_SERVER, secureScheme } from "./servers.js";
 import type { ClientId } from "./types.js";
 
-export { DEFAULT_SERVER };
 const DEFAULT_MCP_URL = "https://mcp.toolstile.com/mcp";
 const LEGACY_SERVER = "https://toolstile.com";
 
@@ -96,9 +96,6 @@ export function saveState(state: State, opts?: StateEnv, beforeWrite?: () => voi
     revisions.set(state, fileText(path));
   }, 0o700);
 }
-
-const isObject = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
 
 function isOrigin(value: string): boolean {
   try {

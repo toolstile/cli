@@ -1,11 +1,10 @@
 import { existsSync } from "node:fs";
-import { parse as parseToml } from "smol-toml";
 import { atomicWrite, fileText, withFileLock } from "./file-lock.js";
-import { parseJsonc } from "./parse.js";
+import { isObject, jsonIndent, parseConfig } from "./parse.js";
 import { CLIENT_NAMES, type TargetFormat, userTargets } from "./sources.js";
 import type { ClientId } from "./types.js";
 
-export const ENTRY = "toolstile";
+const ENTRY = "toolstile";
 
 export interface Target {
   client: ClientId;
@@ -15,7 +14,7 @@ export interface Target {
   detected: boolean;
 }
 
-export interface TargetEnv {
+interface TargetEnv {
   home: string;
   platform: NodeJS.Platform;
   env: Record<string, string | undefined>;
@@ -52,17 +51,6 @@ export class ManualEditError extends Error {
     this.name = "ManualEditError";
   }
 }
-
-export function writeText(link: string, text: string, expected?: string) {
-  return withFileLock(link, () => {
-    if (expected !== undefined && fileText(link) !== expected)
-      throw new Error("The config changed while it was being edited; run the command again.");
-    atomicWrite(link, text);
-  });
-}
-
-export const updateText = (link: string, update: (text: string | null) => string) =>
-  withFileLock(link, () => atomicWrite(link, update(fileText(link))));
 
 const serversKey = (format: TargetFormat) => (format === "vscode" ? "servers" : format === "opencode" ? "mcp" : "mcpServers");
 
@@ -102,15 +90,16 @@ export function readEntry(target: Target): unknown {
   const text = fileText(target.path);
   if (!text?.trim()) return undefined;
   try {
-    if (target.format === "toml") return (parseToml(text) as { mcp_servers?: Record<string, unknown> }).mcp_servers?.[ENTRY];
-    const data = parseJsonc(text) as Record<string, Record<string, unknown> | undefined>;
-    return data?.[serversKey(target.format)]?.[ENTRY];
+    const data = parseConfig(target.path, text);
+    if (!isObject(data)) return undefined;
+    const section = data[target.format === "toml" ? "mcp_servers" : serversKey(target.format)];
+    return isObject(section) ? section[ENTRY] : undefined;
   } catch {
     return undefined;
   }
 }
 
-export type WriteResult = "added" | "updated" | "replaced" | "removed" | "unchanged";
+type WriteResult = "added" | "updated" | "replaced" | "removed" | "unchanged";
 
 const outcome = (command: unknown, existing: unknown): WriteResult =>
   !command ? "removed" : existing === undefined ? "added" : isProxyEntry(existing) ? "updated" : "replaced";
@@ -122,14 +111,14 @@ function writeEntryLocked(target: Target, command: { command: string; args: stri
   const text = fileText(target.path) ?? "";
   if (target.format === "toml") {
     let current: Record<string, unknown> | undefined;
-    try { current = (parseToml(text) as { mcp_servers?: Record<string, unknown> }).mcp_servers; }
+    try { current = (parseConfig(target.path, text) as { mcp_servers?: Record<string, unknown> }).mcp_servers; }
     catch { throw new ManualEditError(target, "its TOML could not be parsed", command ? tomlEntry(command) : ""); }
     const existing = current?.[ENTRY];
     if (!command && (existing === undefined || !isProxyEntry(existing))) return "unchanged";
     let next = withoutTomlTable(text);
     if (command) next = `${next.replace(/\s*$/, "")}${next.trim() ? "\n\n" : ""}${tomlEntry(command)}`;
     let parsed: unknown;
-    try { parsed = (parseToml(next) as { mcp_servers?: Record<string, unknown> }).mcp_servers?.[ENTRY]; }
+    try { parsed = (parseConfig(target.path, next) as { mcp_servers?: Record<string, unknown> }).mcp_servers?.[ENTRY]; }
     catch { parsed = null; }
     if (command ? !isProxyEntry(parsed) : parsed !== undefined)
       throw new ManualEditError(target, "its toolstile server is written in a form setup cannot edit", command ? tomlEntry(command) : "");
@@ -143,12 +132,11 @@ function writeEntryLocked(target: Target, command: { command: string; args: stri
   const entry = command ? jsonEntry(target, command) : undefined;
   const snippet = entry ? JSON.stringify({ [key]: { [ENTRY]: entry } }, null, 2) : "";
   let data: unknown;
-  try { data = text.trim() ? parseJsonc(text) : {}; }
+  try { data = parseConfig(target.path, text); }
   catch { throw new ManualEditError(target, "its JSON could not be parsed", snippet); }
-  if (typeof data !== "object" || data === null || Array.isArray(data))
+  if (!isObject(data))
     throw new ManualEditError(target, "it is not a JSON object", snippet);
-  const object = data as Record<string, unknown>;
-  const servers = (typeof object[key] === "object" && object[key] !== null ? object[key] : {}) as Record<string, unknown>;
+  const servers = isObject(data[key]) ? data[key] : {};
   const existing = servers[ENTRY];
   if (entry ? JSON.stringify(existing) === JSON.stringify(entry) : existing === undefined || !isProxyEntry(existing))
     return "unchanged";
@@ -156,9 +144,8 @@ function writeEntryLocked(target: Target, command: { command: string; args: stri
   catch { throw new ManualEditError(target, "it contains comments", snippet); }
   if (entry) servers[ENTRY] = entry;
   else delete servers[ENTRY];
-  object[key] = servers;
-  const indent = text.match(/\n([ \t]+)"/)?.[1] ?? "  ";
+  data[key] = servers;
   if ((fileText(target.path) ?? "") !== text) throw new Error("The agent config changed; run setup again.");
-  atomicWrite(target.path, `${JSON.stringify(object, null, indent)}\n`);
+  atomicWrite(target.path, `${JSON.stringify(data, null, jsonIndent(text))}\n`);
   return outcome(entry, existing);
 }

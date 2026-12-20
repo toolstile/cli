@@ -1,8 +1,21 @@
 import { createHash } from "node:crypto";
 import { posix, win32 } from "node:path";
 import { argSecrets, classify, urlSecret } from "./secrets.js";
+import { isLoopback } from "./servers.js";
 import { argKeys, CLIENT_NAMES, pointerJoin, type Discovery } from "./sources.js";
 import type { ClientId, Finding, Location, ServerEntry } from "./types.js";
+
+export function groupBy<T, K>(items: Iterable<T>, keyOf: (item: T) => K | null | undefined): Map<K, T[]> {
+  const out = new Map<K, T[]>();
+  for (const item of items) {
+    const key = keyOf(item);
+    if (key === null || key === undefined) continue;
+    const list = out.get(key);
+    if (list) list.push(item);
+    else out.set(key, [item]);
+  }
+  return out;
+}
 
 export const serverLabel = (s: ServerEntry) => `${s.name} (${CLIENT_NAMES[s.client]})`;
 const at = (s: ServerEntry, ...keys: string[]): Location => ({ file: s.file, pointer: keys.reduce(pointerJoin, s.pointer) });
@@ -145,7 +158,7 @@ export const isPinned = (p: Package) =>
   p.version !== null && p.version !== "latest" && p.version !== "next" && !/[\^~*xX><]/.test(p.version) &&
   (p.registry !== "npm" || /^\d+\.\d+\.\d+/.test(p.version) || p.version.startsWith("sha"));
 
-export function identityOf(s: ServerEntry): string | null {
+function identityOf(s: ServerEntry): string | null {
   if (s.url) {
     try { const u = new URL(s.url); return `url:${u.host}${u.pathname.replace(/\/+$/, "")}`; }
     catch { return `url:${s.url}`; }
@@ -156,13 +169,11 @@ export function identityOf(s: ServerEntry): string | null {
   return w.length ? `cmd:${w.join(" ")}` : null;
 }
 
-const AUDIT_LOCAL = /^(localhost|127\.\d+\.\d+\.\d+|\[::1\]|0\.0\.0\.0)$/i;
-
 export function insecureHttpUrl(url: string | undefined): URL | null {
   if (!url) return null;
   try {
     const u = new URL(url);
-    return u.protocol === "http:" && !AUDIT_LOCAL.test(u.hostname) ? u : null;
+    return u.protocol === "http:" && !isLoopback(u.hostname) && u.hostname !== "0.0.0.0" ? u : null;
   } catch { return null; }
 }
 
@@ -177,21 +188,62 @@ function broadRoots(s: ServerEntry, home: string): string[] {
 export const SEVERITY_ORDER = { high: 0, medium: 1, low: 2, info: 3 } as const;
 const TOOLSTILE = /^(url:([a-z0-9-]+\.)*toolstile\.com\/|npm:toolstile$)/i;
 
+export const RULES: Record<string, { heading: string; why: string; fix: string }> = {
+  "plaintext-secret": {
+    heading: "Plaintext secrets",
+    why: "Anything that can read these files can use the credentials, including backups, dotfile syncs and other tools.",
+    fix: "Move them into environment variables, or use the server's OAuth sign-in. Rotate any secret in a file that was shared or synced.",
+  },
+  "insecure-transport": {
+    heading: "Unencrypted remote servers",
+    why: "Requests, tool results and any credentials travel over plain http://.",
+    fix: "Use the server's https:// endpoint.",
+  },
+  "privileged-container": {
+    heading: "Containers with host-level access",
+    why: "--privileged, the Docker socket and host networking give the server effective control of this machine.",
+    fix: "Remove them unless the server truly needs them.",
+  },
+  "copied-secret": {
+    heading: "Credentials copied into several files",
+    why: "Rotating or revoking one of these means finding every copy.",
+    fix: "Keep one copy in your environment or keychain and reference it from each client, or route the clients through one gateway.",
+  },
+  "readable-config": {
+    heading: "Files with secrets that other accounts can read",
+    why: "The file and every folder above it are open, so other accounts on this machine can read the secrets.",
+    fix: "Restrict each file to your user with chmod 600.",
+  },
+  "unpinned-package": {
+    heading: "Unpinned packages",
+    why: "Each start runs whatever version is newest, so a compromised or broken release runs with the server's access.",
+    fix: "Pin an exact version (an image digest or exact tag for Docker).",
+  },
+  "broad-filesystem": {
+    heading: "Filesystem servers with broad access",
+    why: "The allowed root includes SSH keys, cloud credentials and every other config file.",
+    fix: "Allow only the project folders the agent needs.",
+  },
+  "auto-approved-tools": {
+    heading: "Tools that run without asking",
+    why: "A prompt injection in a web page, issue or email the agent reads can call these, including write and delete tools.",
+    fix: "Approve specific read-only tools (mcp__server__tool) instead of whole servers.",
+  },
+};
+
 export const posixQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+export const shellQuote = (value: string) => (/^[\w@%+=:,./-]+$/.test(value) ? value : posixQuote(value));
 
 export function shellPath(path: string, home: string): string {
-  const quote = (p: string) => (/^[\w@%+=:,./-]+$/.test(p) ? p : posixQuote(p));
-  return home && path.startsWith(home + "/") ? `~/${quote(path.slice(home.length + 1))}` : quote(path);
+  return home && path.startsWith(home + "/") ? `~/${shellQuote(path.slice(home.length + 1))}` : shellQuote(path);
 }
 
 export function runChecks(d: Discovery, home: string): Finding[] {
   const findings: Finding[] = [];
   const secrets = d.servers.flatMap(secretsOf);
 
-  const byServer = new Map<ServerEntry, Secret[]>();
-  for (const s of secrets) byServer.set(s.server, [...(byServer.get(s.server) ?? []), s]);
   const counted = new Set<string>();
-  for (const [server, list] of byServer) {
+  for (const [server, list] of groupBy(secrets, (s) => s.server)) {
     const fresh = new Set(list.map((s) => s.hash).filter((h) => !counted.has(h)));
     fresh.forEach((h) => counted.add(h));
     const kinds = [...new Set(list.map((s) => s.kind))].join(", ");
@@ -210,9 +262,7 @@ export function runChecks(d: Discovery, home: string): Finding[] {
     });
   }
 
-  const byHash = new Map<string, Secret[]>();
-  for (const s of secrets) byHash.set(s.hash, [...(byHash.get(s.hash) ?? []), s]);
-  for (const list of byHash.values()) {
+  for (const list of groupBy(secrets, (s) => s.hash).values()) {
     const files = new Set(list.map((s) => s.location.file));
     if (files.size < 2) continue;
     const clientNames = [...new Set(list.map((s) => CLIENT_NAMES[s.server.client]))].join(", ");
@@ -223,7 +273,7 @@ export function runChecks(d: Discovery, home: string): Finding[] {
       subject: `${list[0]!.kind} in ${[...new Set(list.map((s) => s.server.name))].join(", ")}`,
       note: clientNames,
       detail: `One credential is pasted into ${files.size} separate config files (${clientNames}). Rotating or revoking it means finding every copy.`,
-      fix: "Keep one copy in your environment or keychain and reference it from each client, or route the clients through one gateway.",
+      fix: RULES["copied-secret"]!.fix,
       locations: list.map((s) => s.location),
       weight: 2,
     });
@@ -257,7 +307,7 @@ export function runChecks(d: Discovery, home: string): Finding[] {
         subject: serverLabel(s),
         note: `http://${insecure.host}`,
         detail: `${insecure.host} is reached over plain http://, so requests, tool results and any credentials travel unencrypted.`,
-        fix: "Use the server's https:// endpoint.",
+        fix: RULES["insecure-transport"]!.fix,
         locations: [at(s, "url")],
         weight: 10,
       });
@@ -308,7 +358,7 @@ export function runChecks(d: Discovery, home: string): Finding[] {
         subject: serverLabel(s),
         note: `allowed root ${roots.join(", ")}`,
         detail: `Allowed root ${roots.join(", ")} includes SSH keys, cloud credentials and every other config file.`,
-        fix: "Allow only the project folders the agent needs.",
+        fix: RULES["broad-filesystem"]!.fix,
         locations: [at(s, s.argsKey)],
         weight: 4,
       });
@@ -346,12 +396,7 @@ export function runChecks(d: Discovery, home: string): Finding[] {
     });
   }
 
-  const byIdentity = new Map<string, ServerEntry[]>();
-  for (const s of d.servers) {
-    const id = identityOf(s);
-    if (id && !TOOLSTILE.test(id)) byIdentity.set(id, [...(byIdentity.get(id) ?? []), s]);
-  }
-  for (const list of byIdentity.values()) {
+  for (const list of groupBy(d.servers, (s) => { const id = identityOf(s); return id && !TOOLSTILE.test(id) ? id : null; }).values()) {
     const clients = [...new Set(list.map((s) => s.client))] as ClientId[];
     if (clients.length < 2) continue;
     const names = clients.map((c) => CLIENT_NAMES[c]).join(", ");
