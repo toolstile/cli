@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmodSync, linkSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { Agent, get } from "node:http";
 import { connect, createServer } from "node:net";
 import { join } from "node:path";
@@ -10,7 +10,7 @@ import { fileText } from "./file-lock.js";
 export class ServerError extends Error {}
 
 /** How long one health request may take. The first one opens the database. */
-const HEALTH_MS = 10_000;
+export const timing = { healthMs: 10_000 };
 export const POLL_MS = 100;
 /** How long a lock file may stay without a holder's name, which it has only while being written or replaced. */
 const UNNAMED_MS = 5_000;
@@ -27,8 +27,9 @@ function inspect(pid: number): { command: string; started: string } | undefined 
       if (fields[0] === "Z") return undefined;
       return { command: readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0$/, "").replaceAll("\0", " "), started: fields[19] ?? "" };
     }
+    // The C locale would rewrite file names that are not plain ASCII, so use it for the date only.
     const line = execFileSync("ps", ["-ww", "-o", "lstart=,stat=,command=", "-p", String(pid)], {
-      encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], env: { PATH: process.env.PATH, LC_ALL: "C", TZ: "UTC" },
+      encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], env: { PATH: process.env.PATH, LC_TIME: "C", LC_CTYPE: "UTF-8", TZ: "UTC" },
     });
     const [, started, state, command] = /^\s*(\w+ \w+ +\d+ [\d:]+ \d+) +(\S+) +(.*)$/s.exec(line.trimEnd()) ?? [];
     return started && command && !state?.startsWith("Z") ? { command, started } : undefined;
@@ -43,16 +44,22 @@ export function alive(pid: number): boolean {
   catch { return false; }
 }
 
-const real = (path: string) => { try { return realpathSync(path); } catch { return path; } };
+/** Whether two paths name one folder, also through a symlink or, where the disk ignores case, in another case. */
+function sameFolder(a: string, b: string): boolean {
+  if (a === b) return true;
+  try {
+    const [one, two] = [statSync(a, { bigint: true }), statSync(b, { bigint: true })];
+    return one.dev === two.dev && one.ino === two.ino;
+  } catch { return false; }
+}
 
 /**
  * Whether a command line is `toolstile-server start` for this instance, as the CLI runs it: with --data-dir last.
  * Process lists do not separate arguments, so anything else could be another instance's server and does not match.
  */
 export function servesInstance(command: string, directory: string): boolean {
-  const args = /(?:^|[ /])toolstile-server[\w.-]* (.*)$/s.exec(command)?.[1];
-  const given = args && /^start (?:.*? )?--data-dir[= ](.*)$/s.exec(args)?.[1];
-  return !!given && real(given) === real(directory);
+  const given = /(?:^|[ /])toolstile-server[\w.-]* start (?:.*? )?--data-dir[= ](.*)$/s.exec(command)?.[1];
+  return !!given && sameFolder(given, directory);
 }
 
 /** The process named in the instance's ownership file. */
@@ -102,7 +109,7 @@ export async function health(directory: string): Promise<boolean> {
   return new Promise((done) => {
     // An agent of its own, unlike fetch or the global one, never uses the user's proxy settings.
     const request = get({
-      host: WILDCARDS[at.host] ?? at.host, port: at.port, path: "/health", agent: new Agent(), signal: AbortSignal.timeout(HEALTH_MS),
+      host: WILDCARDS[at.host] ?? at.host, port: at.port, path: "/health", agent: new Agent(), signal: AbortSignal.timeout(timing.healthMs),
     }, (response) => {
       done(response.statusCode === 200);
       response.destroy();
@@ -188,7 +195,7 @@ export async function claim(
     if (lock.pid) {
       unnamed = undefined;
       const answers = await health(directory);
-      if (answers || (options.unanswered && lock.foreground && Date.now() - started > HEALTH_MS)) {
+      if (answers || (options.unanswered && lock.foreground && Date.now() - started > timing.healthMs)) {
         const found = owner(directory);
         if (found?.kind === "server") return { release: () => {}, owner: found };
       }

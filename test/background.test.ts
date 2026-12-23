@@ -6,7 +6,7 @@ import { type AddressInfo, createServer as createSocketServer } from "node:net";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it } from "vite-plus/test";
-import { alive, owner, portInUse, servesInstance } from "../src/instance.js";
+import { alive, owner, portInUse, servesInstance, timing } from "../src/instance.js";
 import { type ServerContext, start, stop, usefulOutput } from "../src/server.js";
 import { style } from "../src/style.js";
 import { put, read, useTempDir } from "./helpers.js";
@@ -17,10 +17,10 @@ const CLI = join(import.meta.dirname, "..", "dist", "cli.js");
 const REAL = process.env.TOOLSTILE_TEST_SERVER;
 const pids = new Set<number>();
 
-const home = () => join(dir(), "srv");
+const home = () => join(dir(), "my toolstile-server files");
 const executable = () => join(home(), "toolstile-server");
-/** A space, since process lists do not separate arguments. */
-const data = (name = "my data") => join(dir(), name);
+/** Spaces and an accent, since process lists do not separate arguments and may rewrite other characters. */
+const data = (name = "my start Données") => join(dir(), name);
 const pidOf = (directory = data()) => { const pid = Number(read(join(directory, "pglite.owner"))); pids.add(pid); return pid; };
 
 function setup() {
@@ -72,14 +72,11 @@ async function until(check: () => unknown) {
 const answers = (port: string, path = "/live") => () => fetch(`http://127.0.0.1:${port}${path}`).then((r) => r.ok, () => false);
 
 function context(limits: ServerContext["limits"]) {
-  let err = "";
-  const stderr = new PassThrough();
-  stderr.on("data", (chunk) => (err += chunk));
   const ctx: ServerContext = {
     home: dir(), env: { TOOLSTILE_SERVER_HOME: home(), TOOLSTILE_DATA_DIR: data() }, platform: process.platform, arch: process.arch,
-    fetch: (...args) => fetch(...args), stdout: new PassThrough(), stderr, style: style(false), limits,
+    fetch: (...args) => fetch(...args), stdout: new PassThrough(), stderr: new PassThrough(), style: style(false), limits,
   };
-  return { ctx, err: () => err };
+  return { ctx };
 }
 
 afterEach(() => {
@@ -326,7 +323,7 @@ describe.skipIf(process.platform === "win32")("server in the background", () => 
     const port = await freePort();
     // An HTTPS origin prints no link, so nothing but the server's own output tells whose answer it is.
     expect((await cli(["init", "--data-dir", data(), "--origin", "https://tools.example.com", "--port", port])).status).toBe(0);
-    const starting = launchCli(["start"], { FAKE_MIGRATION_MS: "1000" });
+    const starting = launchCli(["start"], { FAKE_MIGRATION_MS: "6500" });
     await until(() => existsSync(join(data(), "pglite.owner")));
     const thief = createServer((_, response) => response.end("{}")).listen(Number(port), "127.0.0.1");
     await once(thief, "listening");
@@ -366,14 +363,18 @@ describe.skipIf(process.platform === "win32")("server in the background", () => 
     expect([first.status, second.status]).toEqual([0, 0]);
   }, 30_000);
 
-  it.skipIf(REAL)("stops a foreground server that does not answer", async () => {
+  it.skipIf(REAL)("reports and stops a foreground server that does not answer", async () => {
     setup();
     const port = await freePort();
     const foreground = launchCli(["start", "--foreground", "--port", port], { FAKE_SERVER: "hung" });
     await until(answers(port));
-    const stopped = await cli(["stop"]);
-    expect(stopped.status, stopped.err).toBe(0);
-    expect(stopped.err).toContain("The server has stopped.");
+    const { ctx } = context({ stopMs: 500 });
+    const { healthMs } = timing;
+    timing.healthMs = 300;
+    try {
+      await expect(start(ctx, [])).rejects.toThrow(/has not answered for 0.5 seconds. Wait for it, or stop it/);
+      expect(await stop(context({}).ctx, [])).toBe(0);
+    } finally { timing.healthMs = healthMs; }
     expect((await foreground.done).status).toBe(0);
   }, 40_000);
 
@@ -393,6 +394,15 @@ describe.skipIf(process.platform === "win32")("server in the background", () => 
     expect((await cli(["stop"])).status).toBe(0);
   }, 30_000);
 
+  it("recognises a folder given through a symlink or in another case", () => {
+    mkdirSync(data("Real"));
+    symlinkSync(data("Real"), data("link"));
+    const command = `/x/toolstile-server start --data-dir ${data("Real")}`;
+    expect(servesInstance(command, data("link"))).toBe(true);
+    expect(servesInstance(command, data("real"))).toBe(existsSync(data("real")));
+    expect(servesInstance(command, data("other"))).toBe(false);
+  });
+
   it("recognises only this instance's server by its command line", () => {
     const at = "/srv/a b";
     for (const [command, matches] of [
@@ -401,6 +411,7 @@ describe.skipIf(process.platform === "win32")("server in the background", () => 
       ["/x/toolstile-server-linux-x64 start --other --data-dir /srv/a b", true],
       ["/x/toolstile-server start --data-dir /srv/a b --port 1", false],
       ["/x/toolstile-server --data-dir /srv/a b start", false],
+      ["/x/my toolstile-server files/toolstile-server start --data-dir /srv/a b", true],
       ["/x/toolstile-server start --data-dir /srv/a", false],
       ["/x/toolstile-server start --data-dir /srv/a b c", false],
       ["/x/toolstile-server start", false],

@@ -322,13 +322,20 @@ export async function start(ctx: ServerContext, args: string[]): Promise<number>
   const existed = existsSync(directory);
   try { mkdirSync(directory, { recursive: true, mode: 0o700 }); }
   catch (error) { throw new ServerError(`Could not create ${directory}: ${(error as Error).message}`); }
-  const held = await claim(directory, { waiting: waiting(ctx), foreground });
+  const take = () => claim(directory, { waiting: waiting(ctx), foreground, unanswered: true });
+  let held = await take();
   try {
     const fresh = !existsSync(join(directory, "instance.json"));
     if (!fresh && initArgs.length)
       throw new ServerError(`${directory} is already initialized; --origin, --listen and --port apply only to a new instance.`);
-    const current = held.owner ?? (await findOwner(directory));
-    if (current && (current.kind !== "server" || (await answering(ctx, directory, current.pid)))) return alreadyRunning(ctx, directory, current, { foreground, email: own["--email"] });
+    for (;;) {
+      const current = held.owner ?? (await findOwner(directory));
+      if (current && (current.kind !== "server" || (await answering(ctx, directory, current.pid))))
+        return alreadyRunning(ctx, directory, current, { foreground, email: own["--email"] });
+      if (!held.owner) break;
+      // Another command held the lock for that server, which has exited since: take the lock before going on.
+      held = await take();
+    }
 
     // Check before init, so a taken port does not leave a new instance tied to it.
     const at = fresh ? { host: init["--listen"] ?? "127.0.0.1", port: Number(init["--port"] ?? 4310) } : address(directory);
@@ -381,7 +388,7 @@ async function answering(ctx: ServerContext, directory: string, pid: number): Pr
   for (const started = Date.now(); alive(pid); await sleep(POLL_MS)) {
     if (await health(directory)) return true;
     if (Date.now() - started > stopMs(ctx))
-      throw new ServerError(`The server for ${directory} is running (process ${pid}) but does not answer. Stop it, then start it again: ${hint(ctx, directory, "stop")}`);
+      throw new ServerError(`The server for ${directory} is running (process ${pid}) but has not answered for ${stopMs(ctx) / 1000} seconds. Wait for it, or stop it and start it again: ${hint(ctx, directory, "stop")}`);
     still();
   }
   return false;
@@ -498,7 +505,7 @@ async function launch(ctx: ServerContext, executable: string, args: string[], di
         // The link follows the address in the same write, so one more look is enough to know there is none.
         const complete = !loopback || link !== undefined || announced;
         announced = ANNOUNCED.test(text);
-        if ((LISTENING.test(text) && complete) || Date.now() - answered! > LINK_MS) {
+        if ((LISTENING.test(text) && complete) || (migrated && Date.now() - answered! > LINK_MS)) {
           child.unref();
           return { announced, link };
         }
@@ -566,13 +573,13 @@ export async function upgrade(ctx: ServerContext, args: string[]): Promise<numbe
   const directory = dataDir(ctx, own["--data-dir"]);
   // Without the folder there is no instance to keep others away from.
   if (!existsSync(directory)) return upgradeInstance(ctx, own, directory);
-  const held = await claim(directory, { waiting: waiting(ctx), limitMs: CLAIM_MS });
-  try { return await upgradeInstance(ctx, own, directory); }
+  const held = await claim(directory, { waiting: waiting(ctx), limitMs: CLAIM_MS, unanswered: true });
+  try { return await upgradeInstance(ctx, own, directory, held.owner); }
   finally { held.release(); }
 }
 
-async function upgradeInstance(ctx: ServerContext, own: Record<string, string>, directory: string): Promise<number> {
-  const current = await findOwner(directory);
+async function upgradeInstance(ctx: ServerContext, own: Record<string, string>, directory: string, known?: Owner): Promise<number> {
+  const current = known ?? (await findOwner(directory));
   if (current?.kind === "server")
     throw new ServerError(`Stop the server first (process ${current.pid}), then upgrade: ${hint(ctx, directory, "stop")}`);
   if (current) throw blocked(directory, current);
