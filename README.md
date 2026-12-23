@@ -290,11 +290,17 @@ checks it against its published SHA-256 checksum and starts it:
 npx toolstile server start
 ```
 
-On a new instance it runs the server at `http://127.0.0.1:4310` until you press
-Ctrl-C and prints a one-time setup link (it works once and expires after 15
-minutes; each start prints a new one until an account exists). Open it, create
-your account and follow the guided setup. Connect Claude Code to your own
-server with:
+The server runs in the background at `http://127.0.0.1:4310` and keeps running
+after you close the terminal. On a new instance `start` also prints a one-time
+setup link (it works once and expires after 15 minutes; each start prints a new
+one until an account exists). Open it, create your account and follow the guided
+setup. Stop the server with:
+
+```sh
+npx toolstile server stop
+```
+
+Connect Claude Code to your own server with:
 
 ```sh
 claude mcp add --transport http toolstile http://127.0.0.1:4310/mcp
@@ -302,7 +308,9 @@ claude mcp add --transport http toolstile http://127.0.0.1:4310/mcp
 
 | Command | What it does |
 | --- | --- |
-| `server start [--email <you@example.com>]` | Installs on first use and initializes a new instance, then runs the server. `--email` prints an invitation link for that address instead, for instances other people reach over the network |
+| `server start [--email <you@example.com>]` | Installs on first use and initializes a new instance, then starts the server in the background and waits until it answers. `--email` prints an invitation link for that address instead, for instances other people reach over the network |
+| `server start --foreground` | Runs the server in the terminal until Ctrl-C, for systemd, launchd, containers and debugging |
+| `server stop` | Shuts the server down and waits until it has exited |
 | `server install [--edge \| --release <tag>] [--from <file>]` | Installs the latest release, the edge build of the newest main, a named release or a file you built |
 | `server upgrade` | Refuses while the server runs; backs up the instance, then installs the latest release and keeps the previous executable |
 | `server uninstall` | Removes the executable; your data and backups stay |
@@ -310,7 +318,12 @@ claude mcp add --transport http toolstile http://127.0.0.1:4310/mcp
 
 Builds exist for macOS on Apple silicon and Linux (x64 and arm64). The executable
 lives in `~/.local/share/toolstile-server` (`$TOOLSTILE_SERVER_HOME`), its data in
-`~/.local/share/toolstile` (`--data-dir` or `$TOOLSTILE_DATA_DIR`).
+`~/.local/share/toolstile` (`--data-dir` or `$TOOLSTILE_DATA_DIR`). For an instance
+in another folder, give `stop` the same `--data-dir` as `start`.
+
+A server in the background writes its output to `server.log` in the data folder,
+which only you can read. Each start begins a new log and keeps the one before it
+as `server.log.previous`.
 
 ## Use it from code
 

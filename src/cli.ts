@@ -24,6 +24,7 @@ Usage
   npx toolstile whoami              Show the account on the current server
   npx toolstile mcp setup           Choose which agents here use Toolstile
   npx toolstile server start        Run your own Toolstile on this machine
+  npx toolstile server stop         Stop it
 
 The auth, whoami and mcp commands work with Toolstile Cloud (the default), a
 self-hosted server (--server <url>) or the server on this machine (--local).
@@ -144,27 +145,37 @@ const SERVER_HELP = `toolstile server: run your own Toolstile on this machine
 
 Usage
   npx toolstile server start [--email <you@example.com>] [options]
+  npx toolstile server stop [--data-dir <path>]
   npx toolstile server install [--edge | --release <tag>] [--from <file>]
   npx toolstile server upgrade [--edge | --release <tag>] [--from <file>]
   npx toolstile server uninstall
   npx toolstile server <bootstrap|operator|backup|restore|init|version> ...
 
 start downloads toolstile-server, a single executable with its own database,
-on first use, then runs the server until you press Ctrl-C. A new instance on
-this machine (an http:// origin on localhost, 127.0.0.0/8 or [::1]; the
-default is http://127.0.0.1:4310) prints a one-time setup link: open it,
-create your account and follow the guided setup. For a new instance with any
-other origin, or to invite a specific account, pass --email: start then
-prints an invitation link for it.
+on first use, then runs the server in the background. It returns once the
+server answers, and the server keeps running after you close the terminal.
+Its output goes to server.log in the instance folder; each start begins a new
+log and keeps the one before it. stop shuts the server down and waits until it
+has exited. If the server is already running, start prints its address.
 
-upgrade refuses while the server is running, backs up the instance first and
-keeps the executable it replaces. uninstall keeps your data. Other commands
-run toolstile-server directly; see its local operation guide:
+A new instance on this machine (an http:// origin on localhost, 127.0.0.0/8 or
+[::1]; the default is http://127.0.0.1:4310) prints a one-time setup link:
+open it, create your account and follow the guided setup. For a new instance
+with any other origin, or to invite a specific account, pass --email: start
+then prints an invitation link for it.
+
+upgrade refuses while the server is running (run stop first), backs up the
+instance and keeps the executable it replaces. uninstall keeps your data.
+Other commands run toolstile-server directly; see its local operation guide:
 https://github.com/toolstile/toolstile/blob/main/docs/local-operation.md
+
+Options for start and stop
+  --data-dir <path>    Instance folder (default ~/.local/share/toolstile, or TOOLSTILE_DATA_DIR)
 
 Options for start
   --email <address>    Print an invitation link for this account before starting
-  --data-dir <path>    Instance folder (default ~/.local/share/toolstile, or TOOLSTILE_DATA_DIR)
+  --foreground         Run in this terminal until Ctrl-C, for systemd, launchd,
+                       containers and debugging
   --origin <url>       New instance only: its address (default http://127.0.0.1:4310)
   --listen <address>   New instance only: interface to listen on (default 127.0.0.1)
   --port <port>        New instance only: port (default 4310)
@@ -280,17 +291,18 @@ async function command(argv: string[]): Promise<number> {
 async function server(argv: string[]): Promise<number> {
   const [action, ...rest] = argv;
   if (!action || action === "-h" || action === "--help" || action === "help") { process.stdout.write(SERVER_HELP); return action ? 0 : 2; }
-  if ((rest.includes("-h") || rest.includes("--help")) && ["start", "install", "upgrade", "uninstall"].includes(action)) {
+  if ((rest.includes("-h") || rest.includes("--help")) && ["start", "stop", "install", "upgrade", "uninstall"].includes(action)) {
     process.stdout.write(SERVER_HELP);
     return 0;
   }
-  const { install, passthrough, ServerError, split, start, uninstall, upgrade } = await import("./server.js");
+  const { install, passthrough, ServerError, split, start, stop, uninstall, upgrade } = await import("./server.js");
   const ctx: ServerContext = {
     home: homedir(), env: process.env, platform: process.platform, arch: process.arch,
-    fetch: (...args) => fetch(...args), stderr: process.stderr, style: style(useColor(process.stderr)),
+    fetch: (...args) => fetch(...args), stdout: process.stdout, stderr: process.stderr, style: style(useColor(process.stderr)),
   };
   try {
     if (action === "start") return await start(ctx, rest);
+    if (action === "stop") return await stop(ctx, rest);
     if (action === "install") {
       const { own, rest: unknown } = split(rest, ["--release", "--from"]);
       if (unknown.length) throw new ServerError(`Unknown option: ${unknown[0]}`);
