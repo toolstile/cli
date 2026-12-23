@@ -98,7 +98,7 @@ describe.skipIf(process.platform === "win32")("file permissions", () => {
     });
     const context = (served: Record<string, Buffer | string>): ServerContext => ({
       home: homeDir(), env: { TOOLSTILE_SERVER_DOWNLOAD_URL: "https://releases.test/v1" },
-      platform: "linux", arch: "x64", stderr: new PassThrough(), style: style(false),
+      platform: "linux", arch: "x64", stdout: new PassThrough(), stderr: new PassThrough(), style: style(false),
       fetch: (async (url: string) => {
         const file = served[url.replace("https://releases.test/v1/", "")];
         return file === undefined ? new Response("missing", { status: 404 }) : new Response(typeof file === "string" ? file : new Uint8Array(file));

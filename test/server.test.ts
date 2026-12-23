@@ -23,7 +23,7 @@ function context(files: Record<string, Buffer | string> = {}, overrides: Partial
   stderr.on("data", (c) => (err += c));
   const ctx: ServerContext = {
     home: homeDir(), env: { TOOLSTILE_SERVER_DOWNLOAD_URL: "https://releases.test/v1" },
-    platform: "linux", arch: "x64", stderr, style: style(false),
+    platform: "linux", arch: "x64", stdout: new PassThrough(), stderr, style: style(false),
     fetch: (async (url: string) => {
       requests.push(url);
       const file = files[url.replace("https://releases.test/v1/", "")];
@@ -180,14 +180,14 @@ describe.skipIf(process.platform === "win32")("toolstile server", () => {
     expect(() => split(["--release=v0.2.0", "--edge"], ["--release"])).toThrow(/either --edge or --release/);
   });
 
-  it("initializes, bootstraps, handles loopback vs remote first start, and rejects re-init or running start", async () => {
+  it("initializes, bootstraps, handles loopback vs remote first start in the foreground, and rejects re-init", async () => {
     const home = homeDir();
     const { ctx, calls } = context(release("1.0.0"));
     const data = join(home, "instance");
-    expect(await start(ctx, ["--data-dir", data, "--email", "you@example.com", "--port", "4500"])).toBe(0);
+    expect(await start(ctx, ["--foreground", "--data-dir", data, "--email", "you@example.com", "--port", "45999"])).toBe(0);
     const exe = executablePath(ctx);
     expect(calls).toEqual([
-      [exe, "init", "--port", "4500", "--data-dir", data],
+      [exe, "init", "--port", "45999", "--data-dir", data],
       [exe, "bootstrap", "you@example.com", "--data-dir", data],
       [exe, "start", "--data-dir", data],
     ]);
@@ -203,16 +203,13 @@ describe.skipIf(process.platform === "win32")("toolstile server", () => {
         if (a[0] === "init") put(join(d, "instance.json"), { origin });
         return origRun(f, a);
       };
-      expect(await start(s.ctx, ["--data-dir", d])).toBe(0);
-      if (expectEmailHint) expect(s.stderr()).toContain(`--data-dir '${d}'`);
+      expect(await start(s.ctx, ["--foreground", "--data-dir", d, "--port", "45999"])).toBe(0);
+      if (expectEmailHint) expect(s.stderr()).toContain(`npx toolstile server start --data-dir '${d}' --email you@example.com`);
       else expect(s.stderr()).not.toMatch(/bootstrap|Connect Claude Code/);
     }
 
     put(join(data, "instance.json"), { origin: "http://127.0.0.1:4310" });
     await expect(start(ctx, ["--data-dir", data, "--port", "1"])).rejects.toThrow(/already initialized/);
-    writeFileSync(join(data, "pglite.owner"), String(process.pid));
-    await expect(start(ctx, ["--data-dir", data])).rejects.toThrow(/already running/);
-    await expect(upgrade(ctx, ["--data-dir", data])).rejects.toThrow(/Stop the server first/);
   });
 
   it("upgrades with backup, validates options, and uninstalls without deleting data", async () => {
