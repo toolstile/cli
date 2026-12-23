@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { chmodSync, linkSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { Agent, get } from "node:http";
-import { createServer } from "node:net";
+import { connect, createServer } from "node:net";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileText } from "./file-lock.js";
@@ -46,14 +46,13 @@ export function alive(pid: number): boolean {
 const real = (path: string) => { try { return realpathSync(path); } catch { return path; } };
 
 /**
- * Whether a command line is `toolstile-server start` for this instance. The CLI always passes --data-dir,
- * so a server started some other way without it cannot be told from another instance's and does not match.
+ * Whether a command line is `toolstile-server start` for this instance, as the CLI runs it: with --data-dir last.
+ * Process lists do not separate arguments, so anything else could be another instance's server and does not match.
  */
 export function servesInstance(command: string, directory: string): boolean {
   const args = /(?:^|[ /])toolstile-server[\w.-]* (.*)$/s.exec(command)?.[1];
-  if (!args || !/^(?:--data-dir[= ].* )?start(?: |$)/s.test(args)) return false;
-  const given = /(?:^| )--data-dir[= ](.*?)(?= --| start(?: |$)|$)/s.exec(args)?.[1];
-  return given !== undefined && real(given) === real(directory);
+  const given = args && /^start (?:.*? )?--data-dir[= ](.*)$/s.exec(args)?.[1];
+  return !!given && real(given) === real(directory);
 }
 
 /** The process named in the instance's ownership file. */
@@ -124,21 +123,32 @@ export async function findOwner(directory: string): Promise<Owner | undefined> {
   return owner(directory);
 }
 
-export const portInUse = ({ host, port }: Address) =>
-  new Promise<boolean>((done) => {
+/** macOS lets a wildcard address and a specific one share a port, so also check whether anything answers there. */
+export async function portInUse({ host, port }: Address): Promise<boolean> {
+  const taken = await new Promise<boolean>((done) => {
     const probe = createServer();
     probe.once("error", (error) => done(code(error) === "EADDRINUSE"));
     probe.listen({ host, port }, () => probe.close(() => done(false)));
   });
+  return taken || new Promise<boolean>((done) => {
+    const socket = connect({ host: WILDCARDS[host] ?? host, port, timeout: 1_000 });
+    const end = (answered: boolean) => { socket.destroy(); done(answered); };
+    socket.once("connect", () => end(true)).once("error", () => end(false)).once("timeout", () => end(false));
+  });
+}
 
 export const lockPath = (directory: string) => join(directory, "server.lock");
 
 let self: string | undefined;
 
-function tryLock(directory: string): (() => void) | { pid: number } {
+interface Holder { pid: number; foreground: boolean }
+/** Released just now, or still being written: look again. */
+const UNNAMED: Holder = { pid: 0, foreground: false };
+
+function tryLock(directory: string, foreground: boolean): (() => void) | Holder {
   const path = lockPath(directory);
   self ??= inspect(process.pid)?.started ?? "";
-  const mine = `${process.pid} ${randomUUID()} ${self}`;
+  const mine = `${process.pid} ${randomUUID()} ${foreground ? "foreground" : "background"} ${self}`;
   try {
     writeFileSync(path, mine, { flag: "wx", mode: 0o600 });
     return () => { if (fileText(path) === mine) rmSync(path, { force: true }); };
@@ -146,11 +156,10 @@ function tryLock(directory: string): (() => void) | { pid: number } {
     if (code(error) !== "EEXIST") throw new ServerError(`Could not write ${path}: ${(error as Error).message}`);
   }
   const held = fileText(path);
-  // Released just now, or still being written: look again.
-  if (!held) return { pid: 0 };
-  const [id, , ...started] = held.split(" ");
+  if (!held) return UNNAMED;
+  const [id, , mode, ...started] = held.split(" ");
   const pid = Number(id);
-  if (pid !== process.pid && alive(pid) && (inspect(pid)?.started ?? "") === started.join(" ")) return { pid };
+  if (pid !== process.pid && alive(pid) && (inspect(pid)?.started ?? "") === started.join(" ")) return { pid, foreground: mode === "foreground" };
   // Its holder is gone. Move the file away and check it is the one just read, so a lock taken meanwhile survives.
   const aside = `${path}.${randomUUID()}`;
   try {
@@ -158,33 +167,37 @@ function tryLock(directory: string): (() => void) | { pid: number } {
     if (fileText(aside) !== held) linkSync(aside, path);
   } catch {}
   rmSync(aside, { force: true });
-  return { pid: 0 };
+  return UNNAMED;
 }
 
 /**
- * Lets one `start` or `stop` at a time work on an instance. Returns early, without the lock, when the
+ * Lets one `start`, `stop` or `upgrade` at a time work on an instance. Returns early, without the lock, when the
  * instance's server answers while another command holds it: `start --foreground` does for as long as it runs.
+ * With `unanswered`, a foreground server that does not answer is returned too, so it can be stopped.
  */
 export async function claim(
   directory: string,
-  options: { waiting: (pid: number) => void; limitMs?: number },
+  options: { waiting: (pid: number) => void; limitMs?: number; foreground?: boolean; unanswered?: boolean },
 ): Promise<{ release: () => void; owner?: Owner }> {
   const started = Date.now();
-  let named = started;
+  let unnamed: number | undefined;
   let told = false;
   for (;;) {
-    const lock = tryLock(directory);
+    const lock = tryLock(directory, options.foreground === true);
     if (typeof lock === "function") return { release: lock };
     if (lock.pid) {
-      named = Date.now();
-      if (await health(directory)) {
+      unnamed = undefined;
+      const answers = await health(directory);
+      if (answers || (options.unanswered && lock.foreground && Date.now() - started > HEALTH_MS)) {
         const found = owner(directory);
         if (found?.kind === "server") return { release: () => {}, owner: found };
       }
       if (!told) { told = true; options.waiting(lock.pid); }
-    }
-    if (Date.now() - named > UNNAMED_MS || (options.limitMs !== undefined && Date.now() - started > options.limitMs))
-      throw new ServerError(`Another toolstile server command${lock.pid ? ` (process ${lock.pid})` : ""} is still working on ${directory}. Stop it, then try again. If there is none, delete ${lockPath(directory)}.`);
+    } else unnamed ??= Date.now();
+    if (unnamed !== undefined && Date.now() - unnamed > UNNAMED_MS)
+      throw new ServerError(`${lockPath(directory)} was left by a command that crashed. Delete it, then try again.`);
+    if (options.limitMs !== undefined && Date.now() - started > options.limitMs)
+      throw new ServerError(`Another toolstile server command${lock.pid ? ` (process ${lock.pid})` : ""} is still working on ${directory}. Wait for it or stop it, then try again.`);
     await sleep(POLL_MS);
   }
 }

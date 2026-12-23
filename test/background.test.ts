@@ -2,11 +2,11 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { once } from "node:events";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
+import { type AddressInfo, createServer as createSocketServer } from "node:net";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it } from "vite-plus/test";
-import { alive, owner, servesInstance } from "../src/instance.js";
+import { alive, owner, portInUse, servesInstance } from "../src/instance.js";
 import { type ServerContext, start, stop, usefulOutput } from "../src/server.js";
 import { style } from "../src/style.js";
 import { put, read, useTempDir } from "./helpers.js";
@@ -321,13 +321,86 @@ describe.skipIf(process.platform === "win32")("server in the background", () => 
     expect((await cli(["stop"])).status).toBe(0);
   }, 30_000);
 
+  it.skipIf(REAL)("reports a port that is taken while the server starts", async () => {
+    setup();
+    const port = await freePort();
+    // An HTTPS origin prints no link, so nothing but the server's own output tells whose answer it is.
+    expect((await cli(["init", "--data-dir", data(), "--origin", "https://tools.example.com", "--port", port])).status).toBe(0);
+    const starting = launchCli(["start"], { FAKE_MIGRATION_MS: "1000" });
+    await until(() => existsSync(join(data(), "pglite.owner")));
+    const thief = createServer((_, response) => response.end("{}")).listen(Number(port), "127.0.0.1");
+    await once(thief, "listening");
+    try {
+      const result = await starting.done;
+      expect(result.status).toBe(1);
+      expect(result.out).not.toContain("is running at");
+      expect(result.err).toContain(`Is port ${port} in use?`);
+      expect(owner(data())).toBeUndefined();
+    } finally { thief.close(); }
+  }, 30_000);
+
+  it("sees a port taken through a wildcard or a specific address", async () => {
+    for (const [listen, ask] of [["127.0.0.1", "0.0.0.0"], ["0.0.0.0", "127.0.0.1"], ["127.0.0.1", "127.0.0.1"]] as const) {
+      const server = createSocketServer().listen(0, listen);
+      await once(server, "listening");
+      const { port } = server.address() as AddressInfo;
+      expect(await portInUse({ host: ask, port }), `${listen} ${ask}`).toBe(true);
+      server.close();
+      await once(server, "close");
+      expect(await portInUse({ host: ask, port })).toBe(false);
+    }
+  });
+
+  it.skipIf(REAL)("waits for a server that is still shutting down, then starts a new one", async () => {
+    setup();
+    expect((await cli(["start", "--port", await freePort()], { FAKE_SERVER: "slow-stop" })).status).toBe(0);
+    const old = pidOf();
+    process.kill(old, "SIGTERM");
+    const next = await cli(["start"]);
+    expect(next.status, next.err).toBe(0);
+    expect(next.out).toContain("Toolstile is running at");
+    expect(alive(old)).toBe(false);
+    expect(pidOf()).not.toBe(old);
+
+    const [first, second] = await Promise.all([cli(["stop"]), cli(["stop"])]);
+    expect([first.status, second.status]).toEqual([0, 0]);
+  }, 30_000);
+
+  it.skipIf(REAL)("stops a foreground server that does not answer", async () => {
+    setup();
+    const port = await freePort();
+    const foreground = launchCli(["start", "--foreground", "--port", port], { FAKE_SERVER: "hung" });
+    await until(answers(port));
+    const stopped = await cli(["stop"]);
+    expect(stopped.status, stopped.err).toBe(0);
+    expect(stopped.err).toContain("The server has stopped.");
+    expect((await foreground.done).status).toBe(0);
+  }, 40_000);
+
+  it.skipIf(REAL)("keeps a start out while upgrade works, and starts the new version after it", async () => {
+    setup();
+    expect((await cli(["init", "--data-dir", data(), "--port", await freePort()])).status).toBe(0);
+    const from = join(home(), "new-server");
+    copyFileSync(executable(), from);
+    const upgrading = launchCli(["upgrade", "--from", from], { FAKE_BACKUP_MS: "1000" });
+    await until(() => existsSync(join(data(), "server.lock")));
+    const started = await cli(["start"]);
+    expect(started.status, started.err).toBe(0);
+    expect(started.err).toContain("Waiting for another toolstile server command");
+    pidOf();
+    expect(existsSync(`${executable()}.previous`)).toBe(true);
+    expect((await upgrading.done).status).toBe(0);
+    expect((await cli(["stop"])).status).toBe(0);
+  }, 30_000);
+
   it("recognises only this instance's server by its command line", () => {
     const at = "/srv/a b";
     for (const [command, matches] of [
       ["/x/toolstile-server/toolstile-server start --data-dir /srv/a b", true],
       ["node /x/toolstile-server start --data-dir=/srv/a b", true],
-      ["/x/toolstile-server-linux-x64 --data-dir /srv/a b start", true],
-      ["/x/toolstile-server start --data-dir /srv/a b --port 1", true],
+      ["/x/toolstile-server-linux-x64 start --other --data-dir /srv/a b", true],
+      ["/x/toolstile-server start --data-dir /srv/a b --port 1", false],
+      ["/x/toolstile-server --data-dir /srv/a b start", false],
       ["/x/toolstile-server start --data-dir /srv/a", false],
       ["/x/toolstile-server start --data-dir /srv/a b c", false],
       ["/x/toolstile-server start", false],
@@ -335,10 +408,14 @@ describe.skipIf(process.platform === "win32")("server in the background", () => 
       ["/x/toolstile server start --data-dir /srv/a b", false],
       ["vim /x/toolstile-server", false],
     ] as const) expect(servesInstance(command, at), command).toBe(matches);
+    for (const odd of ["/srv/my start dir", "/srv/a --b", "/srv/--data-dir x"]) {
+      expect(servesInstance(`/x/toolstile-server start --data-dir ${odd}`, odd)).toBe(true);
+      expect(servesInstance(`/x/toolstile-server start --data-dir ${odd}`, odd.split(" ")[0]!)).toBe(false);
+    }
   });
 
   it("keeps the telling lines of a failed start", () => {
-    const log = "Migrations applied\n433 | code\n  ^\nerror: Is port 1 in use?\n   at x (y:1)\n\nToolstile is running at http://127.0.0.1:1\n\n  http://127.0.0.1:1/auth/setup#secret\n";
-    expect(usefulOutput(log)).toBe("  Migrations applied\n  error: Is port 1 in use?");
+    const log = "Migrations applied\n433 | code\n  ^\nerror: Is port 1 in use?\n   at x (y:1)\n\nToolstile is running at http://127.0.0.1:1\n\n  http://127.0.0.1:1/auth/setup#secret\nlast words\n";
+    expect(usefulOutput(log)).toBe("  Migrations applied\n  error: Is port 1 in use?\n  last words");
   });
 });
