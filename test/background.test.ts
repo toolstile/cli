@@ -301,14 +301,23 @@ describe.skipIf(process.platform === "win32")("server in the background", () => 
     expect(existsSync(join(data(), "server.lock"))).toBe(false);
   }, 30_000);
 
-  it.skipIf(REAL)("says so when the server prints no setup link", async () => {
+  it.skipIf(REAL)("says so when the server prints no setup link, and never asks the server through a proxy", async () => {
     setup();
-    const started = await cli(["start", "--port", await freePort()], { FAKE_SERVER: "linkless", http_proxy: "http://127.0.0.1:9" });
+    const started = await cli(["start", "--port", await freePort()], { FAKE_SERVER: "linkless" });
     expect(started.status, started.err).toBe(0);
     pidOf();
+    expect(started.out).toContain("or stop the server and start it again to get a new one");
+    expect((await cli(["stop"])).status).toBe(0);
+    // With this variable Node.js sends requests through the proxy, which would make a running server look down.
+    const proxy = { http_proxy: "http://127.0.0.1:9", NODE_USE_ENV_PROXY: "1" };
+    const proxied = await cli(["start"], { FAKE_SERVER: "linkless", ...proxy });
+    expect(proxied.status, proxied.err).toBe(0);
+    pidOf();
+    expect((await cli(["start"], proxy)).out).toContain("already running");
     expect(started.out).toContain("Toolstile is running at http://127.0.0.1:");
     expect(started.out).toContain("has not printed a setup link");
-    expect(started.out).toContain("NO_PROXY=127.0.0.1,localhost");
+    expect(started.out).not.toContain("NO_PROXY");
+    expect(proxied.out).toContain("NO_PROXY=127.0.0.1,localhost");
     expect((await cli(["stop"])).status).toBe(0);
   }, 30_000);
 

@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { chmodSync, linkSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { Agent, get } from "node:http";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -95,29 +96,31 @@ export function address(directory: string): Address | undefined {
 
 const WILDCARDS: Record<string, string> = { "0.0.0.0": "127.0.0.1", "::": "::1" };
 
-/** Asks the instance's own address, not its origin, which may be a proxy that is not up. */
-export async function health(directory: string, request: typeof fetch): Promise<boolean> {
+/** Asks the instance's own address, not its origin, which may be a reverse proxy that is not up. */
+export async function health(directory: string): Promise<boolean> {
   const at = address(directory);
   if (!at) return false;
-  const host = WILDCARDS[at.host] ?? at.host;
-  try {
-    const response = await request(`http://${host.includes(":") ? `[${host}]` : host}:${at.port}/health`, {
-      redirect: "manual", signal: AbortSignal.timeout(HEALTH_MS),
+  return new Promise((done) => {
+    // An agent of its own, unlike fetch or the global one, never uses the user's proxy settings.
+    const request = get({
+      host: WILDCARDS[at.host] ?? at.host, port: at.port, path: "/health", agent: new Agent(), signal: AbortSignal.timeout(HEALTH_MS),
+    }, (response) => {
+      done(response.statusCode === 200);
+      response.destroy();
     });
-    await response.body?.cancel();
-    return response.ok;
-  } catch { return false; }
+    request.on("error", () => done(false));
+  });
 }
 
 /**
  * The process using the instance, if any. The server takes ownership of its database on its first request,
  * not when it starts, so ask it for one before believing that nothing runs.
  */
-export async function findOwner(directory: string, request: typeof fetch): Promise<Owner | undefined> {
+export async function findOwner(directory: string): Promise<Owner | undefined> {
   const found = owner(directory);
   if (found && found.kind !== "stale") return found;
   // The answer alone proves nothing: another instance or program may have this port. Only the ownership file counts.
-  await health(directory, request);
+  await health(directory);
   return owner(directory);
 }
 
@@ -164,7 +167,6 @@ function tryLock(directory: string): (() => void) | { pid: number } {
  */
 export async function claim(
   directory: string,
-  request: typeof fetch,
   options: { waiting: (pid: number) => void; limitMs?: number },
 ): Promise<{ release: () => void; owner?: Owner }> {
   const started = Date.now();
@@ -175,7 +177,7 @@ export async function claim(
     if (typeof lock === "function") return { release: lock };
     if (lock.pid) {
       named = Date.now();
-      if (await health(directory, request)) {
+      if (await health(directory)) {
         const found = owner(directory);
         if (found?.kind === "server") return { release: () => {}, owner: found };
       }

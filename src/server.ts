@@ -30,6 +30,8 @@ const START_MS = 120_000;
  * waiting to print its address does not exit until a minute after it started.
  */
 const STOP_MS = 75_000;
+/** How often to say that the server has not stopped yet. */
+const STILL_MS = 10_000;
 /** How long `stop` waits for another start or stop on the same instance. */
 const CLAIM_MS = 60_000;
 /** How long the server may take to print its address and setup link once it answers. */
@@ -319,12 +321,12 @@ export async function start(ctx: ServerContext, args: string[]): Promise<number>
   const existed = existsSync(directory);
   try { mkdirSync(directory, { recursive: true, mode: 0o700 }); }
   catch (error) { throw new ServerError(`Could not create ${directory}: ${(error as Error).message}`); }
-  const held = await claim(directory, ctx.fetch, { waiting: waiting(ctx) });
+  const held = await claim(directory, { waiting: waiting(ctx) });
   try {
     const fresh = !existsSync(join(directory, "instance.json"));
     if (!fresh && initArgs.length)
       throw new ServerError(`${directory} is already initialized; --origin, --listen and --port apply only to a new instance.`);
-    const current = held.owner ?? (await findOwner(directory, ctx.fetch));
+    const current = held.owner ?? (await findOwner(directory));
     if (current) return alreadyRunning(ctx, directory, current, { foreground, email: own["--email"] });
 
     // Check before init, so a taken port does not leave a new instance tied to it.
@@ -395,7 +397,7 @@ function portTaken({ host, port }: Address, fresh: boolean, directory: string) {
 function missingLink() {
   const proxied = ["http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"].some((name) => process.env[name]);
   return `The server has not printed a setup link. If this instance has no account yet, ${
-    proxied ? "stop it, set NO_PROXY=127.0.0.1,localhost so it can reach itself without your proxy, and start it again." : "look for the link in the log."}\n`;
+    proxied ? "stop the server, set NO_PROXY=127.0.0.1,localhost so it can reach itself without your proxy, and start it again." : "look for the link in the log, or stop the server and start it again to get a new one."}\n`;
 }
 
 /** What the server prints once it listens: its address and, until an account exists, a one-time setup link. */
@@ -443,7 +445,7 @@ async function launch(ctx: ServerContext, executable: string, args: string[], di
         throw fail(`The server did not answer within ${limit / 1000} seconds, so it was ${gone ? "stopped" : "asked to stop"}.${left}`);
       }
       // Another program could answer on this address, so the database must belong to the process just started.
-      if (!answered && (await health(directory, ctx.fetch)) && owner(directory)?.pid === child.pid) answered = Date.now();
+      if (!answered && (await health(directory)) && owner(directory)?.pid === child.pid) answered = Date.now();
       if (answered) {
         const text = output().replaceAll("\r", "");
         const at = text.search(RUNNING);
@@ -465,9 +467,15 @@ async function launch(ctx: ServerContext, executable: string, args: string[], di
 const stopMs = (ctx: ServerContext) => ctx.limits?.stopMs ?? STOP_MS;
 
 async function exited(ctx: ServerContext, gone: () => boolean): Promise<boolean> {
-  const deadline = Date.now() + stopMs(ctx);
+  const started = Date.now();
+  let told = 0;
   while (!gone()) {
-    if (Date.now() > deadline) return false;
+    const waited = Date.now() - started;
+    if (waited > stopMs(ctx)) return false;
+    if (waited - told >= STILL_MS) {
+      told = waited;
+      say(ctx, `Still waiting for the server to finish, ${Math.round(waited / 1000)} seconds so far. This can take a little over a minute.`);
+    }
     await sleep(POLL_MS);
   }
   return true;
@@ -479,9 +487,9 @@ export async function stop(ctx: ServerContext, args: string[]): Promise<number> 
   const directory = dataDir(ctx, own["--data-dir"]);
   const none = () => { say(ctx, `No Toolstile server is running for ${directory}.`); return 0; };
   if (!existsSync(directory)) return none();
-  const held = await claim(directory, ctx.fetch, { waiting: waiting(ctx), limitMs: CLAIM_MS });
+  const held = await claim(directory, { waiting: waiting(ctx), limitMs: CLAIM_MS });
   try {
-    const current = held.owner ?? (await findOwner(directory, ctx.fetch));
+    const current = held.owner ?? (await findOwner(directory));
     if (!current || current.kind === "stale") return none();
     if (current.kind !== "server") throw blocked(directory, current);
     const { pid } = current;
@@ -513,7 +521,7 @@ export async function upgrade(ctx: ServerContext, args: string[]): Promise<numbe
   const { own, rest } = split(args, ["--release", "--from", "--data-dir"]);
   if (rest.length) throw new ServerError(`Unknown option: ${rest[0]}`);
   const directory = dataDir(ctx, own["--data-dir"]);
-  const current = await findOwner(directory, ctx.fetch);
+  const current = await findOwner(directory);
   if (current?.kind === "server")
     throw new ServerError(`Stop the server first (process ${current.pid}), then upgrade: ${hint(ctx, directory, "stop")}`);
   if (current) throw blocked(directory, current);
