@@ -1,8 +1,11 @@
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import { atomicWrite, fileText, withFileLock } from "./file-lock.js";
-import { isObject, jsonIndent } from "./json.js";
+import { canonical, isObject, jsonIndent } from "./json.js";
 import { parseConfig } from "./parse.js";
 import { CLIENT_NAMES, type TargetFormat, userTargets } from "./sources.js";
+import { stateDir } from "./state.js";
+import { tomlStatements } from "./toml.js";
 import type { ClientId } from "./types.js";
 
 const ENTRY = "toolstile";
@@ -13,6 +16,8 @@ export interface Target {
   path: string;
   format: TargetFormat;
   detected: boolean;
+  /** Where the original of an edited TOML config is copied first. */
+  backups: string;
 }
 
 interface TargetEnv {
@@ -28,6 +33,7 @@ export const targets = (opts: TargetEnv): Target[] =>
     path,
     format,
     detected: existsSync(path) || folders.some(existsSync),
+    backups: join(stateDir(opts), "backups"),
   }));
 
 export function proxyCommand(client: ClientId, version: string, platform: NodeJS.Platform) {
@@ -63,28 +69,43 @@ function jsonEntry(target: Target, command: { command: string; args: string[] })
 const tomlEntry = (command: { command: string; args: string[] }) =>
   `[mcp_servers.${ENTRY}]\ncommand = ${JSON.stringify(command.command)}\nargs = [${command.args.map((a) => JSON.stringify(a)).join(", ")}]\n`;
 
+/** Removes a server's tables, or puts `replacement` in their place. Every other line is kept as it is, except one blank line beside a removed table. */
 export function withoutTomlTable(text: string, server = ENTRY, replacement?: string): string {
-  const out: string[] = [];
-  let skipping = false;
-  const plain = (header: string) => header.replace(/\s+/g, "").replace(/"/g, "");
-  const table = plain(`mcp_servers.${server}`);
-  for (const line of text.split("\n")) {
-    const header = line.match(/^\s*\[\s*([^\]]+?)\s*\]\s*(#.*)?$/)?.[1];
-    if (header !== undefined) {
-      const name = plain(header);
-      skipping = name === table || name.startsWith(`${table}.`);
-    }
-    if (skipping && replacement !== undefined) {
-      out.push(replacement.replace(/\n+$/, ""), "");
-      replacement = undefined;
-    }
-    if (!skipping) out.push(line);
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
+  const fresh = replacement?.replace(/\n*$/, "\n").replace(/\n/g, eol);
+  const blocks: { start: number; end: number }[] = [];
+  let inside = false;
+  for (const { start, end, table } of tomlStatements(text)) {
+    if (table) inside = table[0] === "mcp_servers" && table[1] === server;
+    if (!inside) continue;
+    if (table) blocks.push({ start, end });
+    else blocks[blocks.length - 1]!.end = end;
   }
-  if (replacement !== undefined) {
-    while (out.length && out[out.length - 1]!.trim() === "") out.pop();
-    out.push(...(out.length ? [""] : []), replacement.replace(/\n+$/, ""), "");
+  if (!blocks.length) return fresh === undefined ? text : `${text}${text && !text.endsWith("\n") ? eol : ""}${text && eol}${fresh}`;
+
+  const blankBefore = /(^|\n)[ \t]*\r?\n$/;
+  let out = "";
+  let at = 0;
+  for (const [i, block] of blocks.entries()) {
+    out += text.slice(at, block.start);
+    at = block.end;
+    if (i === 0 && fresh !== undefined) { out += fresh; continue; }
+    const blankAfter = /^[ \t]*\r?\n/.exec(text.slice(at))?.[0];
+    if (at >= text.length) out = out.replace(blankBefore, "$1");
+    else if (blankAfter && (!out || blankBefore.test(out))) at += blankAfter.length;
   }
-  return out.join("\n").replace(/\n{3,}$/, "\n\n");
+  return out + text.slice(at);
+}
+
+/** Whether two versions of a TOML config differ only in the toolstile server, which must be `command` in the second or gone when it is null. */
+export function onlyEntryChanged(before: unknown, after: unknown, command: { command: string; args: string[] } | null): boolean {
+  const split = (doc: unknown) => {
+    const { mcp_servers: servers = {}, ...rest } = doc as Record<string, unknown>;
+    const { [ENTRY]: entry, ...others } = servers as Record<string, unknown>;
+    return { entry, rest: canonical([rest, others]) };
+  };
+  const next = split(after);
+  return split(before).rest === next.rest && (command ? canonical(next.entry) === canonical(command) : next.entry === undefined);
 }
 
 export function readEntry(target: Target): unknown {
@@ -108,27 +129,39 @@ const outcome = (command: unknown, existing: unknown): WriteResult =>
 export const writeEntry = (target: Target, command: { command: string; args: string[] } | null): WriteResult =>
   withFileLock(target.path, () => writeEntryLocked(target, command));
 
-function writeEntryLocked(target: Target, command: { command: string; args: string[] } | null): WriteResult {
-  const text = fileText(target.path) ?? "";
-  if (target.format === "toml") {
-    let current: Record<string, unknown> | undefined;
-    try { current = (parseConfig(target.path, text) as { mcp_servers?: Record<string, unknown> }).mcp_servers; }
-    catch { throw new ManualEditError(target, "its TOML could not be parsed", command ? tomlEntry(command) : ""); }
-    const existing = current?.[ENTRY];
-    if (!command && (existing === undefined || !isProxyEntry(existing))) return "unchanged";
-    let next = withoutTomlTable(text);
-    if (command) next = `${next.replace(/\s*$/, "")}${next.trim() ? "\n\n" : ""}${tomlEntry(command)}`;
-    let parsed: unknown;
-    try { parsed = (parseConfig(target.path, next) as { mcp_servers?: Record<string, unknown> }).mcp_servers?.[ENTRY]; }
-    catch { parsed = null; }
-    if (command ? !isProxyEntry(parsed) : parsed !== undefined)
-      throw new ManualEditError(target, "its toolstile server is written in a form setup cannot edit", command ? tomlEntry(command) : "");
-    if (next === text) return "unchanged";
-    if ((fileText(target.path) ?? "") !== text) throw new Error("The agent config changed; run setup again.");
-    atomicWrite(target.path, next);
-    return outcome(command, existing);
-  }
+function writeTomlEntry(target: Target, command: { command: string; args: string[] } | null): WriteResult {
+  const refuse = (reason: string) => new ManualEditError(target, reason, command ? tomlEntry(command) : "");
+  const raw = existsSync(target.path) ? readFileSync(target.path) : Buffer.alloc(0);
+  const text = raw.toString("utf8");
+  if (!Buffer.from(text).equals(raw)) throw refuse("it is not valid UTF-8");
+  let before: Record<string, unknown>;
+  try { before = parseConfig(target.path, text) as Record<string, unknown>; }
+  catch { throw refuse("its TOML could not be parsed"); }
+  const servers = before.mcp_servers ?? {};
+  if (!isObject(servers)) throw refuse("its mcp_servers setting is not a table");
+  const existing = servers[ENTRY];
+  if (command ? canonical(existing) === canonical(command) : existing === undefined || !isProxyEntry(existing)) return "unchanged";
 
+  const bom = text.startsWith("\ufeff") ? "\ufeff" : "";
+  const next = bom + withoutTomlTable(text.slice(bom.length), ENTRY, command ? tomlEntry(command) : undefined);
+  let after: unknown;
+  try { after = next === text ? undefined : parseConfig(target.path, next); } catch {}
+  if (after === undefined) throw refuse("its toolstile server is written in a form setup cannot edit");
+  if (!onlyEntryChanged(before, after, command))
+    throw refuse("setup could not edit its toolstile server without changing something else");
+  if (raw.length) {
+    const folder = join(target.backups, new Date().toISOString().replace(/[:.]/g, "-"));
+    mkdirSync(folder, { recursive: true, mode: 0o700 });
+    atomicWrite(join(folder, `${target.client}-${basename(target.path)}`), raw, 0o600);
+  }
+  if ((fileText(target.path) ?? "") !== text) throw new Error("The agent config changed; run setup again.");
+  atomicWrite(target.path, next);
+  return outcome(command, existing);
+}
+
+function writeEntryLocked(target: Target, command: { command: string; args: string[] } | null): WriteResult {
+  if (target.format === "toml") return writeTomlEntry(target, command);
+  const text = fileText(target.path) ?? "";
   const key = serversKey(target.format);
   const entry = command ? jsonEntry(target, command) : undefined;
   const snippet = entry ? JSON.stringify({ [key]: { [ENTRY]: entry } }, null, 2) : "";

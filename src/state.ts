@@ -13,6 +13,8 @@ export type Edition = "cloud" | "self-hosted";
 export interface AgentLink {
   id: string;
   workspaceId?: string;
+  /** The device it was added under. Missing in files from older versions. */
+  deviceId?: string;
   server: string;
   endpoint?: string;
   label: string;
@@ -52,8 +54,17 @@ export function stateDir({ home = homedir(), env = process.env, platform = proce
 
 export const statePath = (opts?: StateEnv) => join(stateDir(opts), "credentials.json");
 
-const revisions = new WeakMap<State, string | null>();
 export const serverEntry = (state: State, server: string): ServerState => (state.servers[server] ??= {});
+
+/** Sets the device this machine is on a server. Agents added before keep the device they were added under. */
+export function setDevice(state: State, server: string, device: ServerState["device"]): void {
+  const entry = serverEntry(state, server);
+  if (entry.device && entry.device.id !== device?.id)
+    for (const link of Object.values(state.agents)) if (link?.server === server) link.deviceId ??= entry.device.id;
+  entry.device = device;
+}
+
+const revisions = new WeakMap<State, string | null>();
 
 export function loadState(opts?: StateEnv): State {
   const path = statePath(opts);

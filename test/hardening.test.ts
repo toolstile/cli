@@ -84,7 +84,7 @@ it("rejects stale credentials, cross-process races and competing config locks", 
   expect(() => saveState(stale, opts)).toThrow("changed in another command");
   expect(loadState(opts).servers[CLOUD]?.device?.id).toBe("other");
 
-  const target = { client: "cursor" as const, name: "Cursor", path: join(dir, "mcp.json"), format: "mcpServers" as const, detected: true };
+  const target = { client: "cursor" as const, name: "Cursor", path: join(dir, "mcp.json"), format: "mcpServers" as const, detected: true, backups: join(dir, "backups") };
   withFileLock(target.path, () => expect(() => writeEntry(target, { command: "npx", args: ["toolstile", "mcp", "proxy"] })).toThrow("Another command"));
   writeText(target.path, "first"); writeText(target.path, "second");
   expect(() => writeText(target.path, "stale", "first")).toThrow("changed while");

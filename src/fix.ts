@@ -6,7 +6,7 @@ import { withoutTomlTable } from "./agents.js";
 import { groupBy, insecureHttpUrl, isPinned, packageOf, posixQuote, type Secret, secretsOf, serverLabel, SEVERITY_ORDER, shellPath, words } from "./checks.js";
 import { atomicWrite, fileText, updateText, writeText } from "./file-lock.js";
 import { audit, auditDiscovery } from "./index.js";
-import { isObject, jsonIndent } from "./json.js";
+import { canonical, isObject, jsonIndent } from "./json.js";
 import { parseConfig } from "./parse.js";
 import { checklist, type PromptInput, type PromptOutput } from "./prompt.js";
 import { layout, plural, type Style, tildify } from "./report.js";
@@ -328,13 +328,6 @@ export async function planFixes(opts: PlanOptions, discovery?: Discovery): Promi
   manual.sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity]);
   return { fixes, manual, secretsFile, profile, lookedUp };
 }
-
-const canonical = (value: unknown) =>
-  JSON.stringify(value, (_key, v: unknown) =>
-    isObject(v)
-      ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
-      : v,
-  );
 
 function parentOf(data: unknown, path: Key[], create: boolean): Record<Key, unknown> | null {
   let node = data as Record<Key, unknown>;
