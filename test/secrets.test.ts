@@ -83,6 +83,8 @@ describe("secrets in arguments, URLs and defaults", () => {
     ["an unquoted header", sh("x --header X-Api-Key:$(get-secret --name example-token-1)")],
     ["a nested substitution", sh('x -H "X-Api-Key: $(cat $(dirname $0)/example-token-1)"')],
     ["an encoded pair of variables", sh('x --header "Authorization: Basic $(printf %s "$API_USER:$API_PASSWORD" | base64)"')],
+    ["an encoded password after a fixed user name", sh('x --header "Authorization: Basic $(printf %s "example-user:$API_PASSWORD" | base64)"')],
+    ["an encoded password read from a file", sh('x --header "Authorization: Basic $(/bin/echo -n "example-user:$(cat ~/password)" | /usr/bin/base64)"')],
     ["a URL parameter", sh(`x "${REMOTE}?api_key=$(cat ~/.config/example/token)"`)],
     ["a URL path", sh(`x https://mcp.example.com/s/$(get-secret example-token-1)/mcp`)],
     ["a URL password", sh('x "postgres://app:$(get-secret example-token-1)@db.example.com/app"')],
@@ -104,6 +106,10 @@ describe("secrets in arguments, URLs and defaults", () => {
     ["a known token inside backticks", `x --header "Authorization: Bearer \`tool ${GITHUB_TOKEN}\`"`, GITHUB_TOKEN],
     ["an echoed value", `x --header "X-Api-Key: $(echo -n '${LITERAL}')"`, LITERAL],
     ["an encoded value", `x --header "Authorization: Basic $(printf %s 'app:${LITERAL}' | base64)"`, LITERAL],
+    ["a value printed by a full path", `x --header "Authorization: Basic $(/bin/echo -n 'app:${LITERAL}' | base64)"`, LITERAL],
+    ["a value encoded by a full path", `x --header "Authorization: Basic $(printf %s 'app:${LITERAL}' | /usr/bin/base64)"`, LITERAL],
+    ["a value printed through command", `x --header "Authorization: Basic $(command echo -n 'app:${LITERAL}' | base64)"`, LITERAL],
+    ["a default password after a fixed user name", `x --header "Authorization: Basic $(printf %s "example-user:\${P:-${LITERAL}}" | base64)"`, LITERAL],
     ["a header of the inner command", `x --header "Authorization: Bearer $(curl -H "X-Api-Key: ${LITERAL}" https://a.example.com/)"`, LITERAL],
     ["a nested echo", `x --header "X-Api-Key: $(echo $(echo ${LITERAL}))"`, LITERAL],
     ["a URL parameter", `x "${REMOTE}?a=$(id -u)&api_key=${LITERAL}"`, LITERAL],
@@ -153,6 +159,15 @@ describe("secrets in arguments, URLs and defaults", () => {
     const out = named(name, db(secret));
     expect(out).not.toContain(secret);
     expect(out).toContain("••••");
+  });
+
+  it.each<[string, Server]>([
+    ["mcp-remote", { command: "npx", args: ["mcp-remote@0.1.30", "http://prod-s3cret.example.com/sse"] }],
+    ["the url field", { url: "http://prod-s3cret.example.com/sse" }],
+  ])("hides a short secret inside the host name of %s", (_name, server) => {
+    const out = named("s", { ...server, env: { DB: "postgres://app:s3cret@db.example.com/app" } });
+    expect(out).toContain("http://prod-••••.example.com");
+    expect(out).not.toContain("s3cret");
   });
 
   it.each(["args", "env", "server", "file", "plain"])("leaves the report's own words alone when the password is %s", (secret) => {

@@ -348,7 +348,7 @@ export function shellPath(path: string, home: string): string {
 export function maskerFor(d: Discovery): (text: string) => string {
   const names = d.servers.flatMap((s) => {
     const pkg = packageOf(s);
-    return [...s.path, s.name, ...Object.keys(s.env), ...Object.keys(s.headers), ...s.autoApproved, ...(pkg ? [pkg.name, pkg.version ?? ""] : [])];
+    return [...s.path, s.name, insecureRemote(s)?.host ?? "", ...Object.keys(s.env), ...Object.keys(s.headers), ...s.autoApproved, ...(pkg ? [pkg.name, pkg.version ?? ""] : [])];
   });
   return masker(d.servers.flatMap(secretsOf).flatMap((s) => s.parts), [...names, ...d.approvals.map((a) => a.subject)]);
 }

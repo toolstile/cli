@@ -60,7 +60,9 @@ const COMMAND = /\s|^[a-z~./][a-z~./_<-]*$/;
  * then encoded.
  */
 function printed(script: string): string {
-  const [first, ...rest] = splitScript(script).commands;
+  const [first, ...rest] = splitScript(script).commands
+    .map((words) => (/^(command|builtin)$/.test(words[0]!) ? words.slice(1) : words))
+    .map(([program = "", ...args]) => [program.split("/").pop()!, ...args]);
   if (!first || !/^(echo|printf)$/.test(first[0]!) || rest.some(([command]) => !/^(base64|openssl|tr|cat|xxd)$/.test(command!))) return REF;
   return first.slice(1).filter((word) => !/^-[neE]+$|^(%s(\\n)?)+$/.test(word)).join(" ").replace(/\$\w+/g, REF);
 }
@@ -200,7 +202,8 @@ export function findSecret(key: string, value: string): Hit | null {
   if (/^authorization$/i.test(key) || /^(Bearer|Basic|token)\s+\S{8,}$/i.test(v)) {
     const secret = v.replace(/^[A-Za-z][\w-]*\s+/, "");
     const literal = literals(secret)[0]!;
-    const quiet = PLACEHOLDER.test(literal) || FILLER.test(literal) || /^(Bearer|Basic|token)$/i.test(literal) || (secret.includes(REF) && literal.length < 8);
+    const userOnly = /^Basic\s+[^\s:]+:\0$/i.test(v); // a fixed user name with a referenced password
+    const quiet = userOnly || PLACEHOLDER.test(literal) || FILLER.test(literal) || /^(Bearer|Basic|token)$/i.test(literal) || (secret.includes(REF) && literal.length < 8);
     return quiet ? null : { label: "authorization header", parts: partsOf(secret) };
   }
   if (!SECRET_KEY.test(key) || NOT_SECRET_KEY.test(key)) return null;
