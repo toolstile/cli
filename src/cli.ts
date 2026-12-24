@@ -123,15 +123,18 @@ owner-only credentials file, so no secret is written into the agent's config.
 
 Options for setup
   --enable <agents>     Turn these on without prompting (comma-separated)
-  --disable <agents>    Turn these off without prompting
+  --disable <agents>    Turn these off without prompting; agents named in
+                        neither option stay as they are
   --workspace <slug>    Toolstile Cloud workspace the agents use (default: the
                         last one, or personal); self-hosted servers have none
-  --device-name <name>  Name for this machine (default: its hostname)
+  --device-name <name>  Name for this machine (default: the name it already
+                        has, or its hostname)
   --server <url>        Use this server (default: the current one, or
                         TOOLSTILE_SERVER); signs in if needed
   --local               Use the self-hosted server on this machine
-  --switch              Move agents that use another server to this one
-                        without asking (needed without a terminal)
+  --switch              Move agents that use another server or workspace to
+                        this one without asking (another server needs it
+                        without a terminal)
   --no-browser          Do not try to open a browser when signing in
 
 proxy always talks to the server that issued the agent's token; --server,

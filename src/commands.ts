@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { hostname } from "node:os";
 import { isProxyEntry, ManualEditError, proxyCommand, readEntry, type Target, targets, writeEntry } from "./agents.js";
 import { type Account, type Api, ApiError, type Workspace } from "./api.js";
@@ -13,6 +14,7 @@ import {
   loadState,
   saveState,
   serverEntry,
+  setDevice,
   type ServerState,
   type State,
   type StateEnv,
@@ -95,15 +97,28 @@ interface SignInOptions {
   deviceName?: string;
 }
 
+/** Whether the server still lists agents under a device, which then still exists. */
+async function holdsAgents(api: Api, token: string, state: State, server: string, deviceId: string): Promise<boolean> {
+  const links = Object.values(state.agents).filter((link) => link?.server === server && (link.deviceId ?? deviceId) === deviceId);
+  for (const workspaceId of new Set(links.map((link) => link!.workspaceId))) {
+    const found = await api.agents(token, workspaceId, deviceId).catch(() => undefined);
+    if (found?.agents.length) return true;
+  }
+  return false;
+}
+
 async function signIn(ctx: Context, state: State, server: string, options: SignInOptions): Promise<Account> {
   const s = ctx.style;
   const api = ctx.api(server);
+  const entry = serverEntry(state, server);
+  // The server finds a machine's device by name, so send the saved one even when the hostname has changed since.
+  const deviceName = entry.device?.label ?? options.deviceName ?? machineName(ctx);
   const code = await api.deviceCode();
   const link = signInUrl(code.verification_uri_complete, server);
   const target = link ?? signInUrl(code.verification_uri, server);
   if (!target) throw new UserError(`${server} sent a sign-in link for a different address. Check --server and TOOLSTILE_SERVER.`);
   if (link) {
-    link.searchParams.set("device_name", options.deviceName ?? machineName(ctx));
+    link.searchParams.set("device_name", deviceName);
     if (options.next) link.searchParams.set("next", options.next);
   } else {
     ctx.stderr.write(`The sign-in link from ${server} was not valid, so no browser was opened.\n`);
@@ -136,16 +151,19 @@ async function signIn(ctx: Context, state: State, server: string, options: SignI
       throw error;
     }
   }
-  const entry = serverEntry(state, server);
   const previous = entry.session;
   let account: Account;
   try {
     account = await api.account(token);
-    if (previous && previous.email !== account.email) { delete entry.workspace; delete entry.device; }
+    if (previous && previous.email !== account.email) { delete entry.workspace; setDevice(state, server, undefined); }
     entry.edition = editionOf(account);
     if (entry.edition === "self-hosted") delete entry.workspace;
     entry.session = { token, email: account.email, expiresAt: account.expiresAt };
-    if (account.device) entry.device = account.device;
+    // A device renamed in the dashboard is not found by its saved name. Keep it while it still has agents,
+    // unless another name was typed on the approval page.
+    const { device } = account;
+    const renamed = device && entry.device && device.id !== entry.device.id && device.label.toLowerCase() === deviceName.toLowerCase();
+    if (device && !(renamed && (await holdsAgents(api, token, state, server, entry.device!.id)))) setDevice(state, server, device);
     state.current = server;
     saveState(state, stateEnv(ctx));
   } catch (error) {
@@ -154,7 +172,7 @@ async function signIn(ctx: Context, state: State, server: string, options: SignI
     }, "Sign-in cleanup failed. Remove this new CLI session in the Toolstile dashboard.");
   }
   if (previous && previous.token !== token) await api.signOut(previous.token).catch(() => undefined);
-  const deviceLabel = account.device?.label;
+  const deviceLabel = account.device && entry.device?.label;
   print(ctx);
   print(ctx, `Signed in as ${s.bold(account.email)}${deviceLabel ? ` on ${s.bold(deviceLabel)}` : ""}.${options.next ? "" : ` Next: ${s.bold("toolstile mcp setup")}`}`);
   return account;
@@ -348,6 +366,7 @@ export async function setup(ctx: Context, options: SetupOptions): Promise<number
   entry.edition = edition;
   if (workspace) entry.workspace = { id: workspace.id, slug: workspace.slug, name: workspace.name };
   else delete entry.workspace;
+  if (account.device && account.device.id === entry.device?.id) entry.device = account.device;
   saveState(state, stateEnv(ctx));
 
   let device: { id: string; label: string } | undefined;
@@ -358,18 +377,33 @@ export async function setup(ctx: Context, options: SetupOptions): Promise<number
       label: options.deviceName ?? entry.device?.label ?? machineName(ctx),
       rename: options.deviceName !== undefined,
     });
-    entry.device = device;
+    setDevice(state, server, device);
     saveState(state, stateEnv(ctx));
     return device;
   };
   if (options.deviceName) await ensureDevice();
 
-  const remote = new Set(
-    entry.device ? (await api.agents(session.token, workspaceId, entry.device.id)).agents.map((a) => a.id) : [],
-  );
-  const live = (client: ClientId) => {
+  const here = (client: ClientId) => {
     const link = state.agents[client];
-    return !!link && link.server === server && link.workspaceId === workspaceId && remote.has(link.id);
+    return link && link.server === server && link.workspaceId === workspaceId ? link : undefined;
+  };
+  const all = targets(ctx);
+  const remote = new Set<string>();
+  for (const deviceId of new Set([entry.device?.id, ...all.map((t) => here(t.client)?.deviceId)]))
+    if (deviceId) for (const agent of (await api.agents(session.token, workspaceId, deviceId)).agents) remote.add(agent.id);
+  const live = (client: ClientId) => remote.has(here(client)?.id ?? "");
+  const otherWorkspace = (link: AgentLink | undefined) => {
+    if (!link || link.server !== server || link.workspaceId === workspaceId) return undefined;
+    const name = account.workspaces.find((w) => w.id === link.workspaceId)?.name;
+    return name ? `workspace ${name}` : "a workspace you cannot open";
+  };
+  /** What the list says about an agent whose saved access is not simply on for this workspace and device. */
+  const note = (client: ClientId) => {
+    const link = state.agents[client];
+    const place = elsewhere(client)?.server ?? otherWorkspace(link);
+    if (place) return `uses ${place}`;
+    if (link && !live(client)) return "not listed under this device";
+    return link?.deviceId && link.deviceId !== entry.device?.id ? "listed under another device" : undefined;
   };
   const leftBehind: { name: string; server: string }[] = [];
   const removeRemote = async (link: AgentLink, name: string, strict = link.server !== server) => {
@@ -382,7 +416,6 @@ export async function setup(ctx: Context, options: SetupOptions): Promise<number
       });
   };
   const deviceLabel = entry.device?.label ?? machineName(ctx);
-  const all = targets(ctx);
   const shown = all.filter((t) => t.detected || live(t.client) || state.agents[t.client] || enable.includes(t.client));
   if (!shown.length) {
     print(ctx, "No supported agents found on this machine. Supported: " + all.map((t) => t.name).join(", ") + ".");
@@ -390,49 +423,58 @@ export async function setup(ctx: Context, options: SetupOptions): Promise<number
   }
   const where = `${workspace ? ` · workspace ${s.bold(workspace.name)}` : ""} · device ${s.bold(deviceLabel)}`;
 
-  let wanted: Set<ClientId>;
-  if (enable.length || disable.length) {
-    wanted = new Set(all.filter((t) => live(t.client)).map((t) => t.client));
-    for (const c of enable) wanted.add(c);
-    for (const c of disable) wanted.delete(c);
-  } else if (interactive(ctx)) {
+  // Agents in neither set stay as they are.
+  let on = new Set(enable);
+  let off = new Set(disable);
+  const picking = !on.size && !off.size;
+  if (picking && interactive(ctx)) {
     print(ctx, `Signed in to ${server} as ${account.email}${where}`);
+    const before = shown.map((t) => live(t.client));
     const picked = await checklist(
       "Which agents on this machine should use Toolstile?",
-      shown.map((t) => ({
+      shown.map((t, i) => ({
         label: t.name,
-        hint: elsewhere(t.client) ? `uses ${elsewhere(t.client)!.server}` : t.detected ? tildify(t.path, ctx.home) : "not found on this machine",
-        checked: live(t.client),
+        hint: note(t.client) ?? (t.detected ? tildify(t.path, ctx.home) : "not found on this machine"),
+        checked: before[i]!,
       })),
       ctx.stdin, ctx.stdout,
     );
     if (!picked) { print(ctx, "Cancelled; nothing changed."); return 0; }
-    wanted = new Set(shown.filter((_, i) => picked[i]).map((t) => t.client));
-  } else {
+    on = new Set(shown.filter((_, i) => picked[i]).map((t) => t.client));
+    off = new Set(shown.filter((_, i) => before[i] && !picked[i]).map((t) => t.client));
+  } else if (picking) {
     print(ctx, `${server}${where}`);
     for (const t of shown) {
-      const other = elsewhere(t.client);
-      print(ctx, `  ${live(t.client) ? "enabled " : "disabled"}  ${t.client.padEnd(14)} ${t.name}${other ? `  (uses ${other.server})` : ""}`);
+      const about = note(t.client);
+      print(ctx, `  ${live(t.client) ? "enabled " : "disabled"}  ${t.client.padEnd(14)} ${t.name}${about ? `  (${about})` : ""}`);
     }
     print(ctx);
     print(ctx, "Choose agents with --enable and --disable, for example: toolstile mcp setup --enable claude-code,codex");
     return 0;
   }
   if (!options.switch)
-    for (const client of [...wanted]) {
-      const other = elsewhere(client);
-      if (other && !(await confirmSwitch(ctx, CLIENT_NAMES[client], other.server, server))) wanted.delete(client);
+    for (const client of [...on]) {
+      const other = elsewhere(client)?.server;
+      // Naming an agent is enough to move it between workspaces; ticking it, perhaps with "all", is not.
+      const from = other ?? (picking ? otherWorkspace(state.agents[client]) : undefined);
+      const to = !other && workspace ? `workspace ${workspace.name}` : server;
+      if (from && !(await confirmSwitch(ctx, CLIENT_NAMES[client], from, to))) on.delete(client);
     }
 
   const manual: { target: Target; error: ManualEditError; enable: boolean }[] = [];
   const changes: string[] = [];
   const turnedOn: string[] = [];
   const replaced: string[] = [];
+  let backups: string | undefined;
+  const write = (target: Target, command: Parameters<typeof writeEntry>[1]) => {
+    const result = writeEntry(target, command);
+    if (result !== "unchanged" && target.format === "toml" && existsSync(target.backups)) backups = target.backups;
+    return result;
+  };
   for (const target of all) {
-    const want = wanted.has(target.client);
     const link = state.agents[target.client];
-    if (!want && link && link.server !== server && !disable.includes(target.client)) continue;
-    if (want) {
+    if (on.has(target.client)) {
+      const movedFrom = otherWorkspace(link);
       let replacedAuthorization = false;
       if (live(target.client) && link && link.endpoint !== endpoint) {
         link.endpoint = endpoint;
@@ -441,7 +483,7 @@ export async function setup(ctx: Context, options: SetupOptions): Promise<number
       if (!live(target.client)) {
         const { id: deviceId } = await ensureDevice();
         const created = await api.addAgent(session.token, { workspaceId, deviceId, label: target.name });
-        state.agents[target.client] = { id: created.id, workspaceId, server, endpoint, label: created.label, token: created.token };
+        state.agents[target.client] = { id: created.id, workspaceId, deviceId, server, endpoint, label: created.label, token: created.token };
         try { saveState(state, stateEnv(ctx)); }
         catch (error) {
           await compensate(error, async () => {
@@ -453,9 +495,9 @@ export async function setup(ctx: Context, options: SetupOptions): Promise<number
         replacedAuthorization = !!link;
       }
       try {
-        const result = withCurrentState(state, stateEnv(ctx), () => writeEntry(target, proxyCommand(target.client, ctx.version, ctx.platform)));
+        const result = withCurrentState(state, stateEnv(ctx), () => write(target, proxyCommand(target.client, ctx.version, ctx.platform)));
         if (!live(target.client) || result !== "unchanged") {
-          changes.push(`${s.bold("+")} ${target.name}  ${s.dim(tildify(target.path, ctx.home))}`);
+          changes.push(`${s.bold("+")} ${target.name}  ${s.dim(`${tildify(target.path, ctx.home)}${movedFrom ? `, moved from ${movedFrom}` : ""}`)}`);
           turnedOn.push(target.name);
         }
         if (result === "replaced") replaced.push(target.name);
@@ -468,9 +510,9 @@ export async function setup(ctx: Context, options: SetupOptions): Promise<number
             ctx.stderr.write(`Could not confirm removal of the old ${target.name} authorization (${link.id}) at ${link.server}. Check for it in that server's dashboard.\n`);
           });
       }
-    } else if (link || isProxyEntry(readEntry(target))) {
+    } else if (off.has(target.client) && (link || isProxyEntry(readEntry(target)))) {
       const removeLocal = () => {
-        try { writeEntry(target, null); }
+        try { write(target, null); }
         catch (error) {
           if (!(error instanceof ManualEditError)) throw error;
           manual.push({ target, error, enable: false });
@@ -484,7 +526,7 @@ export async function setup(ctx: Context, options: SetupOptions): Promise<number
           throw new UserError(`Disabled locally, but remote cleanup failed. Remove ${target.name} authorization (${link.id}) in the Toolstile dashboard at ${link.server}.`);
         });
       }
-      changes.push(`${s.bold("-")} ${target.name}`);
+      changes.push(`${s.bold("-")} ${target.name}  ${s.dim("turned off")}`);
     }
   }
 
@@ -494,6 +536,7 @@ export async function setup(ctx: Context, options: SetupOptions): Promise<number
     print(ctx);
     print(ctx, turnedOn.length ? `Restart ${listNames(turnedOn)} to pick up the change.` : "Restart agents that are running to pick up the change.");
   } else print(ctx, "Nothing to change.");
+  if (backups) print(ctx, s.dim(`The TOML config as it was before is saved in ${tildify(backups, ctx.home)}.`));
   if (replaced.length) {
     print(ctx);
     print(ctx, `Replaced an existing "toolstile" server in ${replaced.join(", ")}. If it signed in directly, remove that older agent under Devices & agents in the dashboard.`);
@@ -508,7 +551,7 @@ export async function setup(ctx: Context, options: SetupOptions): Promise<number
     if (enable) { print(ctx, "Add this entry yourself:"); print(ctx, error.snippet.replace(/^/gm, "  ")); }
     else print(ctx, `Remove its "toolstile" server entry yourself.`);
   }
-  if (wanted.size) {
+  if (on.size) {
     print(ctx);
     print(ctx, workspace
       ? `Choose which MCP servers they can use: ${server}/${workspace.slug}/access`

@@ -183,10 +183,11 @@ npx toolstile mcp setup --enable claude-code
 If the machine is not signed in yet, `mcp setup` first prints a link and a code.
 Open the link on any device with a browser (your laptop or phone) and sign in.
 The page fills in the code and this machine's name; edit the name if you like,
-check the code matches and approve. Setup then carries on by itself. The machine
-appears under that name in the Toolstile dashboard. Nothing has to reach the
-machine you are signing in, so it works over SSH, in containers and on servers
-without a browser.
+check the code matches and approve. A machine that signed in before keeps the
+name it has in the dashboard, even when its hostname has changed. Setup then
+carries on by itself. The machine appears under that name in the Toolstile
+dashboard. Nothing has to reach the machine you are signing in, so it works over
+SSH, in containers and on servers without a browser.
 
 `npx toolstile auth login` runs only the sign-in, the same way. Setup also signs
 in again when the saved sign-in has expired, or when it targets a server this
@@ -195,7 +196,10 @@ machine is not signed in to yet.
 `mcp setup` lists the agents it finds (Claude Code, Claude Desktop, Cursor,
 Codex, VS Code, Windsurf, Devin Desktop, Gemini CLI, Cline, Grok Build, OpenCode,
 Kiro, Antigravity) and lets you turn each one on or
-off. Run it again any time to change the selection. Each enabled agent appears
+off. Run it again any time to change the selection. Setup only turns off agents
+you untick or name with `--disable`. An agent that uses another workspace or
+server is listed with that place and unticked: tick it to move it here, or leave
+it alone. Each enabled agent appears
 under this machine in the Toolstile dashboard with its own access, so you can
 grant, limit or revoke it there; then choose which MCP servers it can use.
 
@@ -209,6 +213,7 @@ Which agents on this machine should use Toolstile?
 
 Without a terminal, pass the choice as flags:
 `npx toolstile mcp setup --enable claude-code,codex --disable cursor`.
+Agents you do not name stay as they are.
 
 How it stays out of your configs: an enabled agent's config gets a `toolstile`
 server that runs `npx -y toolstile@<version> mcp proxy --agent <agent>`. The proxy
@@ -216,9 +221,13 @@ relays the agent's MCP messages to Toolstile using that agent's own token, which
 lives only in the CLI's credentials file (`~/.config/toolstile/credentials.json`,
 readable by you alone; `%APPDATA%\toolstile` on Windows). No token is written
 into the agent's config, so `toolstile audit` has nothing to flag. JSON configs
-with comments are not rewritten; setup prints the entry to add yourself.
+with comments are not rewritten; setup prints the entry to add yourself. In the
+`config.toml` of Codex and Grok Build only the `toolstile` server changes: setup
+checks the edited file before it writes it, refuses if anything else would
+change, and first copies the original to `~/.config/toolstile/backups/`, readable
+by you alone.
 
-The CLI keeps the credentials file, `--fix`'s `secrets.env` and its backups in one
+The CLI keeps the credentials file, `--fix`'s `secrets.env` and config backups in one
 folder: `$TOOLSTILE_CONFIG_DIR` when set, otherwise `%APPDATA%\toolstile` on
 Windows and `$XDG_CONFIG_HOME/toolstile` (default `~/.config/toolstile`)
 elsewhere.
@@ -261,7 +270,9 @@ A self-hosted server has no workspaces, so setup does not ask for one and
 can use different servers: setup on one server leaves agents that use another
 alone. Turning on an agent that uses another server moves it, so setup asks
 first; without a terminal, add `--switch`. Its access on the old server is
-removed when this machine is still signed in there.
+removed when this machine is still signed in there. Moving an agent to another
+workspace works the same way: ticking it in the list asks first, and naming it
+with `--enable` moves it.
 
 An agent's token is only ever sent to the server that issued it. `mcp proxy`
 ignores `--server`, `--local` and `TOOLSTILE_SERVER`, and never follows a
@@ -275,10 +286,10 @@ redirect.
 | `--json` | `auth status`, `whoami` | Print JSON |
 | `--no-browser` | `auth login`, `mcp setup` | Do not try to open a browser on this machine |
 | `--enable <agents>` | `mcp setup` | Turn these on without prompting (comma-separated) |
-| `--disable <agents>` | `mcp setup` | Turn these off without prompting |
-| `--switch` | `mcp setup` | Move agents that use another server to this one without asking |
+| `--disable <agents>` | `mcp setup` | Turn these off without prompting. Agents named in neither option stay as they are |
+| `--switch` | `mcp setup` | Move agents that use another server or workspace to this one without asking |
 | `--workspace <slug>` | `mcp setup` | Toolstile Cloud workspace the agents use (default: the last one, or personal) |
-| `--device-name <name>` | `mcp setup` | Name for this machine in the dashboard (default: its hostname) |
+| `--device-name <name>` | `mcp setup` | Name for this machine in the dashboard (default: the name it already has, or its hostname) |
 
 ## Run Toolstile on your machine
 

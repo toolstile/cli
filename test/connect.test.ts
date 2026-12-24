@@ -246,7 +246,7 @@ describe("auth, setup and stdio proxy", () => {
 });
 
 describe("credential conflicts and revocation order", () => {
-  it("publishes disable before cleanup, rejects stale writes and does not recreate disabled config", async () => {
+  it("publishes disable before cleanup and does not recreate disabled config", async () => {
     const { api, agents } = fakeApi();
     const { ctx } = makeContext(homeDir(), api);
     await login(ctx, { browser: false });
@@ -257,12 +257,14 @@ describe("credential conflicts and revocation order", () => {
     const origRemove = api.removeAgent;
     api.removeAgent = async (...args) => { if (args[2] === oldId) await g.pause(); return origRemove(...args); };
     const disabling = setup(ctx, { disable: "cursor" });
-    const rejected = expect(disabling).rejects.toThrow("changed in another command");
     await g.reached;
     expect(loadState(opts()).agents.cursor).toBeUndefined();
     expect(await setup(ctx, { enable: "cursor,codex" })).toBe(0);
-    g.release(); await rejected;
+    // The first command goes on to revoke what it turned off, and leaves the other command's agents alone
+    g.release();
+    expect(await disabling).toBe(0);
     expect(agents.has(oldId)).toBe(false);
+    expect(readEntry(target("codex"))).toBeTruthy();
     expect(readEntry(target("cursor"))).toBeTruthy();
 
     // Failed remote disable stays locally removed
