@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { posix, win32 } from "node:path";
-import { argSecrets, classify, urlSecret } from "./secrets.js";
+import { findArgSecrets, findSecret, findUrlSecret, type Hit, MASK, masker, resolved, splitCommand } from "./secrets.js";
 import { isLoopback } from "./servers.js";
 import { argKeys, CLIENT_NAMES, pointerJoin, type Discovery } from "./sources.js";
 import type { ClientId, Finding, Location, ServerEntry } from "./types.js";
@@ -27,19 +27,22 @@ export interface Secret {
   kind: string;
   hash: string;
   value: string;
+  parts: string[];
 }
 
 const hash = (v: string) => createHash("sha256").update(v.trim()).digest("hex");
 
 export function secretsOf(s: ServerEntry): Secret[] {
   const out: Secret[] = [];
-  const add = (value: string, kind: string, ...keys: string[]) =>
-    out.push({ server: s, location: at(s, ...keys), keys, kind, hash: hash(value), value });
-  for (const [k, v] of Object.entries(s.env)) { const kind = classify(k, v); if (kind) add(v, kind, s.envKey, k); }
-  for (const [k, v] of Object.entries(s.headers)) { const kind = classify(k, v); if (kind) add(v, kind, s.headerKeys[k] ?? "headers", k); }
-  for (const [k, v] of Object.entries(s.extraSecrets)) { const kind = classify(k, v); if (kind) add(v, kind, k); }
-  for (const { index, label: kind } of argSecrets(s.args)) add(s.args[index]!, kind, ...argKeys(s, index));
-  if (s.url) { const kind = urlSecret(s.url); if (kind) add(s.url, kind, "url"); }
+  const add = (value: string, hit: Hit | null | undefined, ...keys: string[]) => {
+    if (hit) out.push({ server: s, location: at(s, ...keys), keys, kind: hit.label, hash: hash(hit.parts[0]!), value, parts: hit.parts });
+  };
+  for (const [k, v] of Object.entries(s.env)) add(v, findSecret(k, v), s.envKey, k);
+  for (const [k, v] of Object.entries(s.headers)) add(v, findSecret(k, v), s.headerKeys[k] ?? "headers", k);
+  for (const [k, v] of Object.entries(s.extraSecrets)) add(v, findSecret(k, v), k);
+  for (const { index, hit } of findArgSecrets(s.args)) add(s.args[index]!, hit, ...argKeys(s, index));
+  if (!s.args.length && s.command && /\s/.test(s.command.trim())) add(s.command, findArgSecrets(splitCommand(s.command))[0]?.hit, "command");
+  if (s.url) add(s.url, findUrlSecret(s.url), "url");
   return out;
 }
 
@@ -169,12 +172,66 @@ function identityOf(s: ServerEntry): string | null {
   return w.length ? `cmd:${w.join(" ")}` : null;
 }
 
-export function insecureHttpUrl(url: string | undefined): URL | null {
-  if (!url) return null;
+function insecureHttpUrl(url: string): URL | null {
   try {
     const u = new URL(url);
-    return u.protocol === "http:" && !isLoopback(u.hostname) && u.hostname !== "0.0.0.0" ? u : null;
+    return u.protocol === "http:" && !isLoopback(u.hostname) && u.hostname !== "0.0.0.0" && !u.hostname.endsWith(".localhost") ? u : null;
   } catch { return null; }
+}
+
+/** The plain http:// address a server is reached at, in its own `url` or passed to mcp-remote. */
+export function insecureRemote(s: ServerEntry): { host: string; keys: string[] } | null {
+  const own = s.url && insecureHttpUrl(resolved(s.url));
+  if (own) return { host: own.host, keys: ["url"] };
+  const { list, arg } = words(s);
+  const bridge = list.findIndex((w) => /(^|[\\/])mcp-remote(@[^\\/]*|\.cmd|[\\/].*)?$/.test(w));
+  if (bridge === -1) return null;
+  const target = list.findIndex((w, i) => i > bridge && /^["']?https?:\/\//i.test(resolved(w)));
+  const url = target === -1 ? null : insecureHttpUrl(resolved(list[target]!).replace(/^["']|["']$/g, ""));
+  return url && { host: url.host, keys: arg[target]! >= 0 ? argKeys(s, arg[target]!) : ["command"] };
+}
+
+const CONTAINER_SWITCHES = new Set([
+  "--detach", "--disable-content-trust", "--env-host", "--help", "--init", "--interactive", "--no-healthcheck", "--no-hosts", "--no-hostname",
+  "--oom-kill-disable", "--privileged", "--publish-all", "--quiet", "--read-only", "--replace", "--rm", "--rmi", "--sig-proxy", "--tty", "--use-api-socket",
+]);
+
+/** The options before the image of a `docker run` or `podman run`, each with its value. */
+function containerOptions(s: ServerEntry): [name: string, value: string | null][] {
+  const [command, ...rest] = words(s).list;
+  if (!/^(docker|podman)$/i.test(base(command ?? ""))) return [];
+  const out: [string, string | null][] = [];
+  let running = false;
+  for (let i = 0; i < rest.length; i++) {
+    const word = rest[i]!;
+    if (!running && word === "container") continue;
+    if (!running && word === "run") { running = true; continue; }
+    if (word === "--" || !word.startsWith("-")) break;
+    let [, name, value] = /^(--[^=]+)(?:=([^]*))?$/.exec(word) ?? [];
+    let isSwitch = CONTAINER_SWITCHES.has(name ?? "");
+    if (!name) {
+      const [, , letter, rest] = /^-([diPqt]*)([a-zA-Z]?)=?([^]*)$/.exec(word) ?? [];
+      name = `-${letter ?? ""}`;
+      value = rest || undefined;
+      isSwitch = !letter;
+    }
+    if (value === undefined && !isSwitch) {
+      const next = rest[i + 1] ?? "-";
+      if (!/^--?[A-Za-z]|^-$/.test(next) && (running || next !== "run")) value = rest[++i];
+    }
+    if (running) out.push([name, value ?? null]);
+  }
+  return running ? out : [];
+}
+
+function containerRisks(s: ServerEntry): string[] {
+  const risks = containerOptions(s).flatMap(([name, value]) => {
+    if (name === "--privileged") return value && /^(false|0|f)$/i.test(value) ? [] : [name];
+    if (name === "--net" || name === "--network") return /^(name=)?host([:,]|$)/.test(value ?? "") ? [`${name}=host`] : [];
+    if (name !== "-v" && name !== "--volume" && name !== "--mount") return [];
+    return /docker\.sock\b/.test(value ?? "") ? ["the Docker socket"] : /podman\.sock\b/.test(value ?? "") ? ["the Podman socket"] : [];
+  });
+  return [...new Set(risks)];
 }
 
 function broadRoots(s: ServerEntry, home: string): string[] {
@@ -201,7 +258,7 @@ export const RULES: Record<string, { heading: string; why: string; fix: string }
   },
   "privileged-container": {
     heading: "Containers with host-level access",
-    why: "--privileged, the Docker socket and host networking give the server effective control of this machine.",
+    why: "--privileged, the Docker or Podman socket and host networking give the server effective control of this machine.",
     fix: "Remove them unless the server truly needs them.",
   },
   "copied-secret": {
@@ -241,9 +298,10 @@ export function shellPath(path: string, home: string): string {
 export function runChecks(d: Discovery, home: string): Finding[] {
   const findings: Finding[] = [];
   const secrets = d.servers.flatMap(secretsOf);
+  const byServer = groupBy(secrets, (s) => s.server);
 
   const counted = new Set<string>();
-  for (const [server, list] of groupBy(secrets, (s) => s.server)) {
+  for (const [server, list] of byServer) {
     const fresh = new Set(list.map((s) => s.hash).filter((h) => !counted.has(h)));
     fresh.forEach((h) => counted.add(h));
     const kinds = [...new Set(list.map((s) => s.kind))].join(", ");
@@ -298,7 +356,7 @@ export function runChecks(d: Discovery, home: string): Finding[] {
   }
 
   for (const s of d.servers) {
-    const insecure = insecureHttpUrl(s.url);
+    const insecure = insecureRemote(s);
     if (insecure) {
       findings.push({
         rule: "insecure-transport",
@@ -308,7 +366,7 @@ export function runChecks(d: Discovery, home: string): Finding[] {
         note: `http://${insecure.host}`,
         detail: `${insecure.host} is reached over plain http://, so requests, tool results and any credentials travel unencrypted.`,
         fix: RULES["insecure-transport"]!.fix,
-        locations: [at(s, "url")],
+        locations: [at(s, ...insecure.keys)],
         weight: 10,
       });
     }
@@ -316,7 +374,10 @@ export function runChecks(d: Discovery, home: string): Finding[] {
     const pkg = packageOf(s);
     if (pkg && !isPinned(pkg)) {
       const where = pkg.registry === "docker" ? "image" : "package";
-      const spec = `${pkg.name}${pkg.version ? `@${pkg.version}` : ""}`;
+      const location = pkg.argIndex >= 0 ? at(s, ...argKeys(s, pkg.argIndex)) : at(s, "command");
+      const isSecret = byServer.get(s)?.some((x) => x.location.pointer === location.pointer && x.parts.some((part) => `${pkg.name}@${pkg.version}`.includes(part)));
+      const name = isSecret ? MASK : pkg.name;
+      const spec = isSecret ? MASK : `${name}${pkg.version ? `@${pkg.version}` : ""}`;
       findings.push({
         rule: "unpinned-package",
         severity: "medium",
@@ -325,28 +386,26 @@ export function runChecks(d: Discovery, home: string): Finding[] {
         note: spec,
         detail: `${spec} resolves to whatever version is newest each time the server starts, so a compromised or broken release runs with this server's access.`,
         fix: pkg.registry === "docker"
-          ? `Pin an image digest or exact tag, for example ${pkg.name}:<version>.`
-          : `Pin an exact version, for example ${pkg.name}${pkg.registry === "pypi" ? "==" : "@"}<version>.`,
-        locations: [pkg.argIndex >= 0 ? at(s, ...argKeys(s, pkg.argIndex)) : at(s, "command")],
+          ? `Pin an image digest or exact tag, for example ${name}:<version>.`
+          : `Pin an exact version, for example ${name}${pkg.registry === "pypi" ? "==" : "@"}<version>.`,
+        locations: [location],
         weight: 4,
       });
     }
 
-    if (pkg?.registry === "docker") {
-      const risky = [...new Set(words(s).list.filter((a) => a === "--privileged" || /\/var\/run\/docker\.sock/.test(a) || a === "--net=host" || a === "--network=host"))];
-      if (risky.length) {
-        findings.push({
-          rule: "privileged-container",
-          severity: "high",
-          title: `Container with host-level access: ${serverLabel(s)}`,
-          subject: serverLabel(s),
-          note: risky.join(", "),
-          detail: `The server runs with ${risky.join(", ")}, which gives it effective control of the host.`,
-          fix: "Remove --privileged and the Docker socket mount unless the server truly needs them.",
-          locations: [at(s, s.argsKey)],
-          weight: 10,
-        });
-      }
+    const risky = containerRisks(s);
+    if (risky.length) {
+      findings.push({
+        rule: "privileged-container",
+        severity: "high",
+        title: `Container with host-level access: ${serverLabel(s)}`,
+        subject: serverLabel(s),
+        note: risky.join(", "),
+        detail: `The server runs with ${risky.join(", ")}, which gives it effective control of the host.`,
+        fix: "Remove --privileged, host networking and the Docker or Podman socket unless the server truly needs them.",
+        locations: [at(s, s.args.length ? s.argsKey : "command")],
+        weight: 10,
+      });
     }
 
     const roots = broadRoots(s, home);
@@ -413,7 +472,12 @@ export function runChecks(d: Discovery, home: string): Finding[] {
     });
   }
 
-  return findings.sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity]);
+  const hide = masker(secrets.flatMap((s) => s.parts));
+  return findings.map((f) => ({
+    ...f,
+    title: hide(f.title), subject: hide(f.subject), note: hide(f.note), detail: hide(f.detail), fix: hide(f.fix),
+    locations: f.locations.map((l) => ({ file: l.file, pointer: hide(l.pointer) })),
+  })).sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity]);
 }
 
 export function score(findings: Finding[]): { score: number; grade: string } {
