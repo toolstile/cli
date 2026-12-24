@@ -1,4 +1,4 @@
-import { splitCommand, splitScript } from "./shell.js";
+import { replaceSubstitutions, splitCommand, splitScript } from "./shell.js";
 
 /** Secret detection. Values are only classified here; callers never print them. `parts` hold the secret text itself, for hashing and masking. */
 
@@ -52,10 +52,32 @@ function merge(hits: (Hit | null)[]): Hit | null {
 const REF = "\0";
 const BARE_REF = /^([A-Za-z][\w-]*\s+)?(?:\$(?:env:)?[A-Za-z_]\w*|%[A-Za-z_]\w*%)$/;
 
-/** The value with each variable reference replaced by its default, or by REF when it has none. */
-function resolve(value: string): { text: string; defaults: [name: string, value: string][] } {
+/** Tells a command from the characters a generated password can hold between two backticks. */
+const COMMAND = /\s|^[a-z~./][a-z~./_<-]*$/;
+
+/**
+ * What a command substitution puts in its place: REF, or the text when it only prints one, also when that text is
+ * then encoded.
+ */
+function printed(script: string): string {
+  const [first, ...rest] = splitScript(script).commands;
+  if (!first || !/^(echo|printf)$/.test(first[0]!) || rest.some(([command]) => !/^(base64|openssl|tr|cat|xxd)$/.test(command!))) return REF;
+  return first.slice(1).filter((word) => !/^-[neE]+$|^(%s(\\n)?)+$/.test(word)).join(" ").replace(/\$\w+/g, REF);
+}
+
+/**
+ * The value with each variable reference replaced by its default, or by REF when it has none, and each command
+ * substitution by what it prints. `scripts` holds the commands of those substitutions.
+ */
+function resolve(value: string): { text: string; defaults: [name: string, value: string][]; scripts: string[] } {
   const defaults: [string, string][] = [];
-  let text = value.trim().replace(/(?<!\$)\{(?:env|file):[^{}]+\}/g, REF);
+  const scripts: string[] = [];
+  const plain = replaceSubstitutions(value.trim(), (script, whole) => {
+    if (!COMMAND.test(script)) return whole;
+    scripts.push(script);
+    return replaceSubstitutions(printed(script), printed);
+  });
+  let text = replaceSubstitutions(plain, (script, whole) => (COMMAND.test(script) ? REF : whole)).replace(/(?<!\$)\{(?:env|file):[^{}]+\}/g, REF);
   for (let before = ""; before !== text; ) {
     before = text;
     text = text.replace(/\$\{([^{}]*)\}/g, (_all, inner: string) => {
@@ -65,7 +87,7 @@ function resolve(value: string): { text: string; defaults: [name: string, value:
       return m[2]!;
     });
   }
-  return { text: text.replace(BARE_REF, `$1${REF}`), defaults };
+  return { text: text.replace(BARE_REF, `$1${REF}`), defaults, scripts };
 }
 
 export const resolved = (value: string) => resolve(value).text;
@@ -78,7 +100,7 @@ const partsOf = (text: string) => literals(text).filter((part, i) => i === 0 || 
 function matchPattern(value: string): Hit | null {
   return merge(ALL_PATTERNS.flatMap(([re, label]) => [...value.matchAll(re)].map((m) => {
     const part = m[1] ?? m[0];
-    return part.includes(REF) || FILLER.test(part) ? null : { label, parts: [part] };
+    return part.includes(REF) || BARE_REF.test(part) || FILLER.test(part) ? null : { label, parts: [part] };
   })));
 }
 
@@ -99,6 +121,7 @@ function nameStrength(name: string): "secret" | "maybe" | null {
 }
 
 function namedSecret(name: string, text: string, label = "credential"): Hit | null {
+  if (BARE_REF.test(text)) return null;
   const strength = nameStrength(name);
   const value = literals(text)[0]!;
   if (!strength || value.length < 8 || PLACEHOLDER.test(value) || FILLER.test(value)) return null;
@@ -123,7 +146,7 @@ function pathSecrets(host: string, path: string): string[] {
   const segments = path.split("/").filter(Boolean);
   return segments.filter((raw, i) => {
     const text = decode(raw);
-    if (text.includes(REF) || FILLER.test(text)) return false;
+    if (text.includes(REF) || BARE_REF.test(text) || FILLER.test(text)) return false;
     const before = segments[i - 1] ?? "";
     const keyed = before === "s" || (before === "u" && /(^|\.)make\.com$/i.test(host)) || /^webhooks?$/i.test(before) || nameStrength(before) === "secret";
     if (keyed && text.length >= 16 && /\d/.test(text) && /[a-z]/i.test(text) && (UUID.test(text) || !/^[a-z0-9]+([-_.][a-z0-9]+)+$/.test(text))) return true;
@@ -141,7 +164,7 @@ function urlHit(url: string): Hit | null {
   if (known) found.push(known);
   const at = authority!.lastIndexOf("@");
   const password = authority!.slice(0, Math.max(at, 0)).split(":").slice(1).join(":");
-  if (password && !password.includes(REF) && !FILLER.test(password)) found.push({ label: "password in URL", parts: [password] });
+  if (password && !password.includes(REF) && !BARE_REF.test(password) && !FILLER.test(password)) found.push({ label: "password in URL", parts: [password] });
   for (const pair of `${query ?? ""}&${hash ?? ""}`.split("&")) {
     const eq = pair.indexOf("=");
     if (eq < 1) continue;
@@ -154,14 +177,24 @@ function urlHit(url: string): Hit | null {
   return merge(found);
 }
 
-const defaultHit = (defaults: [string, string][]) => merge(defaults.map(([name, value]) => namedSecret(name, value)));
+let depth = 0;
+
+/** Secrets in the defaults and command substitutions of a value. Substitutions are followed two levels down. */
+function hiddenHit({ defaults, scripts }: ReturnType<typeof resolve>): Hit | null {
+  const inDefaults = defaults.map(([name, value]) => namedSecret(name, value));
+  depth++;
+  try {
+    return merge([...inDefaults, ...scripts.flatMap((script) => [matchPattern(script), depth > 2 ? null : wordsHit(splitScript(script).commands.flat())])]);
+  } finally { depth--; }
+}
 
 /** The first secret in a named value, such as an environment variable or header. */
 export function findSecret(key: string, value: string): Hit | null {
-  const { text: v, defaults } = resolve(value);
-  if (!v || v === REF) return null;
-  if (/^(https?|wss?):\/\//i.test(v)) return merge([urlHit(v), defaultHit(defaults)]);
-  const known = merge([matchPattern(v), defaultHit(defaults)]);
+  const found = resolve(value);
+  const { text: v } = found;
+  if (!v || v === REF) return hiddenHit(found);
+  if (/^(https?|wss?):\/\//i.test(v)) return merge([urlHit(v), hiddenHit(found)]);
+  const known = merge([matchPattern(v), hiddenHit(found)]);
   if (known) return known;
 
   if (/^authorization$/i.test(key) || /^(Bearer|Basic|token)\s+\S{8,}$/i.test(v)) {
@@ -180,8 +213,8 @@ export function findSecret(key: string, value: string): Hit | null {
 export const classify = (key: string, value: string) => findSecret(key, value)?.label ?? null;
 
 export function findUrlSecret(url: string): Hit | null {
-  const { text, defaults } = resolve(url);
-  return merge([urlHit(text), defaultHit(defaults)]);
+  const found = resolve(url);
+  return merge([urlHit(found.text), hiddenHit(found)]);
 }
 
 function headerHit(text: string): Hit | null {
@@ -198,9 +231,10 @@ function headerHit(text: string): Hit | null {
 }
 
 function embeddedHit(text: string): Hit | null {
-  const { text: v, defaults } = resolve(text);
+  const found = resolve(text);
+  const v = found.text;
   const urls = [...v.matchAll(/\b(?:https?|wss?):\/\/[^\s"'`<>]+/gi)].map(([url]) => urlHit(url));
-  return merge([...urls, matchPattern(v), defaultHit(defaults)]);
+  return merge([...urls, matchPattern(v), hiddenHit(found)]);
 }
 
 function argHit(arg: string, prev: string | undefined): Hit | null {

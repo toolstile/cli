@@ -74,6 +74,59 @@ describe("secrets in arguments, URLs and defaults", () => {
   ];
   it.each(quiet)("stays quiet about %s", (_name, server) => expect(check(server).found).toEqual([]));
 
+  const sh = (text: string): Server => ({ command: "sh", args: ["-c", text] });
+  const LITERAL = "literalvalue42";
+  it.each<[string, Server]>([
+    ["a header", sh('x --header "Authorization: Bearer $(cat ~/.config/example/token)"')],
+    ["a header in backticks", sh('x --header "X-Api-Key: `cat ~/.config/example/token`"')],
+    ["a header with quotes inside", sh('x --header "Authorization: Bearer $(cat "$HOME/my files/token" | tr -d \'\\n\')"')],
+    ["an unquoted header", sh("x --header X-Api-Key:$(get-secret --name example-token-1)")],
+    ["a nested substitution", sh('x -H "X-Api-Key: $(cat $(dirname $0)/example-token-1)"')],
+    ["an encoded pair of variables", sh('x --header "Authorization: Basic $(printf %s "$API_USER:$API_PASSWORD" | base64)"')],
+    ["a URL parameter", sh(`x "${REMOTE}?api_key=$(cat ~/.config/example/token)"`)],
+    ["a URL path", sh(`x https://mcp.example.com/s/$(get-secret example-token-1)/mcp`)],
+    ["a URL password", sh('x "postgres://app:$(get-secret example-token-1)@db.example.com/app"')],
+    ["an env value", sh("API_TOKEN=$(op read op://vault/example-item-1/password) exec x")],
+    ["an exported env value", sh('export API_TOKEN="`get-secret example-token-1`"; x')],
+    ["a container env value", sh('docker run -e "API_TOKEN=$(get-secret example-token-1)" ghcr.io/acme/mcp:1.0.0')],
+    ["a default", sh('API_TOKEN="${API_TOKEN:-$(get-secret example-token-1)}" x')],
+    ["a command string", { command: 'x --header "Authorization: Bearer $(cat ~/.config/example/token)"' }],
+    ["the env block", { command: "x", env: { API_TOKEN: "$(get-secret example-token-1)" } }],
+    ["a plain variable in a URL", sh(`x "${REMOTE}?api_key=$EXAMPLE_API_KEY" "postgres://app:$EXAMPLE_DB_PASSWORD@db.example.com/app"`)],
+    ["a plain variable in the url field", { url: `${REMOTE}?api_key=$EXAMPLE_API_KEY` }],
+  ])("stays quiet about a reference in %s", (_name, server) => expect(check(server).found).toEqual([]));
+
+  it.each<[string, string, string]>([
+    ["text before it", `x --header "Authorization: Bearer ${LITERAL}$(id -u)"`, LITERAL],
+    ["text after it", `x --header "X-Api-Key: $(id -u)${LITERAL}"`, LITERAL],
+    ["a header beside another header", `x -H "X-Api-Key: $(cat key)" -H "X-Auth-Token: ${LITERAL}"`, LITERAL],
+    ["a known token inside it", `x --header "Authorization: Bearer $(echo ${GITHUB_TOKEN})"`, GITHUB_TOKEN],
+    ["a known token inside backticks", `x --header "Authorization: Bearer \`tool ${GITHUB_TOKEN}\`"`, GITHUB_TOKEN],
+    ["an echoed value", `x --header "X-Api-Key: $(echo -n '${LITERAL}')"`, LITERAL],
+    ["an encoded value", `x --header "Authorization: Basic $(printf %s 'app:${LITERAL}' | base64)"`, LITERAL],
+    ["a header of the inner command", `x --header "Authorization: Bearer $(curl -H "X-Api-Key: ${LITERAL}" https://a.example.com/)"`, LITERAL],
+    ["a nested echo", `x --header "X-Api-Key: $(echo $(echo ${LITERAL}))"`, LITERAL],
+    ["a URL parameter", `x "${REMOTE}?a=$(id -u)&api_key=${LITERAL}"`, LITERAL],
+    ["an echoed URL parameter", `x "${REMOTE}?api_key=$(echo ${LITERAL})"`, LITERAL],
+    ["an echoed env value", `API_TOKEN=$(echo ${LITERAL}) x`, LITERAL],
+    ["an env value beside it", `API_TOKEN="$(id -u)-${LITERAL}" x`, LITERAL],
+    ["an open substitution", `x --header "Authorization: Bearer ${LITERAL}$(cat"`, LITERAL],
+  ])("reports a literal secret with a substitution: %s", (_name, text, secret) => {
+    const { found, out } = check(sh(text));
+    expect(found).toEqual(["plaintext-secret args[1]"]);
+    expect(out).not.toContain(secret);
+  });
+
+  it("still reports a password with backticks in it", () =>
+    expect(check({ command: "x", env: { DB_PASSWORD: "aB3`x9!K`q7Zp" } }).found).toEqual(["plaintext-secret env.DB_PASSWORD"]));
+
+  it("reads deeply nested substitutions quickly", () => {
+    const deep = `${"$(echo ".repeat(3000)}x${")".repeat(3000)}`;
+    const started = Date.now();
+    check(sh(`x --header "X-Api-Key: ${deep}" ${"$(".repeat(3000)}`));
+    expect(Date.now() - started).toBeLessThan(5000);
+  });
+
   it("counts one secret pasted as a header and as an argument once", () => {
     const { result } = check({ ...remote(REMOTE, "--header", `Authorization: ${API_KEY}`), env: { MY_TOKEN: API_KEY.slice(7) } });
     expect(result.findings.map((f) => [f.locations.length, f.weight])).toEqual([[2, 10]]);
