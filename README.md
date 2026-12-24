@@ -12,9 +12,9 @@ Antigravity and grades them for:
 
 | Check | Severity |
 | --- | --- |
-| API keys, tokens and passwords written into config files, URLs or arguments | high |
-| Remote servers reached over plain `http://` | high |
-| Containers run with `--privileged`, the Docker socket or host networking (`--net=host`) | high |
+| API keys, tokens and passwords written into config files: `env`, headers, arguments, URL parameters and paths, and `${VAR:-default}` values | high |
+| Remote servers reached over plain `http://`, also through `mcp-remote` | high |
+| Docker or Podman containers run with `--privileged`, the Docker or Podman socket or host networking (`--network host`) | high |
 | The same credential pasted into several clients' configs | medium |
 | Config files holding secrets that other accounts can reach (file and folder permissions) | medium |
 | `npx`, `uvx` and `docker` servers that run whatever version is newest | medium |
@@ -56,10 +56,10 @@ lists every change it can make, as a diff with secret values hidden, then lets
 you pick which to apply (space toggles, enter applies):
 
 ```text
-  1.  HIGH   github (Cursor): move secret to $GITHUB_PERSONAL_ACCESS_TOKEN
+  1.  HIGH   github (Cursor): move secret to $TOOLSTILE_MCP_GITHUB_GITHUB_PERSONAL_ACCESS_TOKEN
              ~/.cursor/mcp.json  mcpServers.github.env.GITHUB_PERSONAL_ACCESS_TOKEN
              - "••••"
-             + "${env:GITHUB_PERSONAL_ACCESS_TOKEN}"
+             + "${env:TOOLSTILE_MCP_GITHUB_GITHUB_PERSONAL_ACCESS_TOKEN}"
   2.  MEDIUM linear (Claude Code): pin linear-mcp to 1.4.2
              ~/.claude.json  mcpServers.linear.args[1]
              - "linear-mcp"
@@ -68,13 +68,14 @@ you pick which to apply (space toggles, enter applies):
 
 | Finding | What `--fix` does |
 | --- | --- |
-| Plaintext secret in `env` or a header | Replaces the value with a variable reference in the client's own syntax (`${NAME}` for Claude Code, Gemini CLI, Grok Build and Kiro, `${env:NAME}` for Cursor, VS Code and Windsurf, `{env:NAME}` for OpenCode, `env_vars` / `bearer_token_env_var` / `env_http_headers` for Codex). Kiro asks you to approve each variable the first time it reads one. The value goes into `~/.config/toolstile/secrets.env` (mode 600), and one line in your shell profile (`~/.zshrc`, `~/.bash_profile` or `~/.bashrc`, `~/.profile`, or fish's `conf.d`) loads it. A secret shared by several clients becomes one variable. |
+| Plaintext secret in `env` or a header | Replaces the value with a variable reference in the client's own syntax (`${NAME}` for Claude Code, Gemini CLI, Grok Build and Kiro, `${env:NAME}` for Cursor, VS Code and Windsurf, `{env:NAME}` for OpenCode, `bearer_token_env_var` / `env_http_headers` for Codex). Kiro asks you to approve each variable the first time it reads one. The value goes into `~/.config/toolstile/secrets.env` (mode 600), and one line in your shell profile (`~/.zshrc`, `~/.bash_profile` or `~/.bashrc`, `~/.profile`, or fish's `conf.d`) loads it. The variable is named after the server and the key, such as `TOOLSTILE_MCP_PG_DATABASE_URL`, so no other tool picks it up as its own setting; the server still gets the value as `DATABASE_URL`. A secret shared by several clients becomes one variable. |
 | Config file with secrets readable by other accounts | `chmod 600` |
 | Unpinned npm or PyPI package | Pins the version that is current now, looked up on npm or PyPI |
 | Rule that approves a whole server, or `enableAllProjectMcpServers` | Removes it. These start unselected, since the agent then asks before each tool. |
 
-Everything else (secrets in arguments or URLs, Claude Desktop and Cline, which
-cannot read variables, Antigravity, which documents no variable references,
+Everything else (secrets in arguments, URLs or `${VAR:-default}` values, Codex
+`env` values, because Codex cannot pass a variable on under another name, Claude
+Desktop and Cline, which cannot read variables, Antigravity, which documents no variable references,
 Devin Desktop, Windows, `http://` servers, Docker images, broad
 filesystem roots and auto-approve lists) is listed with what to change by hand.
 
@@ -85,6 +86,11 @@ a Codex server's table is rewritten in place. The original files are copied to
 them once your agents work. After moving secrets, open a new terminal and restart
 your agents so they start with the variables, and rotate any secret that sat in a
 shared or synced file.
+
+Releases up to 0.10.0 saved secrets under the key's own name, such as
+`DATABASE_URL`, which other tools may read too. Those setups keep working and
+`--fix` does not change them. It lists each older name still in `secrets.env`, the
+agents that use it and the name to change it to.
 
 `--dry-run` only shows the changes; `--yes` (or `-y`) applies the ones that start
 selected without asking.

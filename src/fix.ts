@@ -3,13 +3,14 @@ import { basename, dirname, join } from "node:path";
 import { applyEdits, modify } from "jsonc-parser";
 import { stringify as stringifyToml } from "smol-toml";
 import { withoutTomlTable } from "./agents.js";
-import { groupBy, insecureHttpUrl, isPinned, packageOf, posixQuote, type Secret, secretsOf, serverLabel, SEVERITY_ORDER, shellPath, words } from "./checks.js";
+import { groupBy, insecureRemote, isPinned, maskerFor, packageOf, posixQuote, type Secret, secretsOf, serverLabel, SEVERITY_ORDER, shellPath, words } from "./checks.js";
 import { atomicWrite, fileText, updateText, writeText } from "./file-lock.js";
 import { audit, auditDiscovery } from "./index.js";
 import { canonical, isObject, jsonIndent } from "./json.js";
 import { parseConfig } from "./parse.js";
 import { checklist, type PromptInput, type PromptOutput } from "./prompt.js";
-import { layout, plural, type Style, tildify } from "./report.js";
+import { layout, listNames, plural, type Style, tildify } from "./report.js";
+import { hasReference, MASK } from "./secrets.js";
 import { argKeys, CLIENT_NAMES, discover, type Discovery, pointerJoin, type ScanOptions } from "./sources.js";
 import { stateDir } from "./state.js";
 import type { ClientId, ServerEntry, Severity } from "./types.js";
@@ -20,7 +21,6 @@ type Op =
   | { type: "set"; file: string; path: Key[]; value: unknown; was?: unknown }
   | { type: "remove"; file: string; path: Key[]; was?: unknown }
   | { type: "remove-item"; file: string; path: Key[]; value: string }
-  | { type: "append"; file: string; path: Key[]; value: string }
   | { type: "chmod"; file: string; mode: number };
 
 interface Fix {
@@ -52,13 +52,21 @@ interface Plan {
   secretsFile: string;
   profile: { path: string; line: string } | null;
   lookedUp: number;
+  older: OlderExport[];
+}
+
+/** A secret an earlier --fix saved under a name without the prefix. */
+interface OlderExport {
+  name: string;
+  rename: string;
+  usedBy: string[];
+  passedBy: string[];
 }
 
 interface PlanOptions extends ScanOptions {
   fetch?: typeof fetch;
 }
 
-const MASK = "••••";
 const DOLLAR = (n: string) => `\${${n}}`;
 const ENV_REF = (n: string) => `\${env:${n}}`;
 const REFERENCE: Partial<Record<ClientId, (name: string) => string>> = {
@@ -67,10 +75,10 @@ const REFERENCE: Partial<Record<ClientId, (name: string) => string>> = {
   cursor: ENV_REF, windsurf: ENV_REF, vscode: ENV_REF,
 };
 
-const envName = (text: string) => {
-  const name = text.toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_+|_+$/g, "");
-  return /^[0-9]/.test(name) ? `_${name}` : name || "SECRET";
-};
+/** Starts every name --fix exports, so no other tool picks a server's secret up as its own setting. */
+const PREFIX = "TOOLSTILE_MCP_";
+const envName = (server: string, key: string) =>
+  PREFIX + ([server, key].map((part) => part.toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_+|_+$/g, "")).filter(Boolean).join("_") || "SECRET");
 
 const secretsPath = (opts: { home: string; env: Record<string, string | undefined>; platform: NodeJS.Platform }) =>
   join(stateDir(opts), "secrets.env");
@@ -79,8 +87,8 @@ function parseSecrets(text: string | null): Map<string, string> {
   const out = new Map<string, string>();
   if (!text) return out;
   for (const line of text.split("\n")) {
-    const m = /^export ([A-Za-z_][A-Za-z0-9_]*)='(.*)'$/.exec(line);
-    if (m) out.set(m[1]!, m[2]!.replace(/'\\''/g, "'"));
+    const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(?:'(.*)'|"(.*)"|(.*))$/.exec(line);
+    if (m) out.set(m[1]!, m[2]?.replace(/'\\''/g, "'") ?? m[3] ?? m[4]!);
   }
   return out;
 }
@@ -111,24 +119,23 @@ class Names {
 
   private claim(name: string, value: string) {
     this.taken.set(name, value);
-    if (!this.byValue.has(value)) this.byValue.set(value, name);
+    if (name.startsWith(PREFIX) && !this.byValue.has(value)) this.byValue.set(value, name);
   }
 
-  fits(name: string, value: string) {
+  private fits(name: string, value: string) {
     const held = this.taken.get(name) ?? this.env[name];
     return held === undefined || held === value;
   }
 
-  pick(bases: string[], value: string, exact = false): string | null {
+  /** One name per value, so a secret shared by several clients is saved once. */
+  pick(server: string, key: string, value: string): string {
     const known = this.byValue.get(value);
-    if (known && !exact) return known;
-    const candidates = exact
-      ? bases.filter((name) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name))
-      : [...bases, ...[2, 3, 4, 5, 6, 7, 8, 9].map((n) => `${bases[0]}_${n}`)].map(envName);
-    for (const name of candidates) {
-      if (this.fits(name, value)) { this.claim(name, value); return name; }
-    }
-    return null;
+    if (known) return known;
+    const first = envName(server, key);
+    let name = first;
+    for (let n = 2; !this.fits(name, value); n++) name = `${first}_${n}`;
+    this.claim(name, value);
+    return name;
   }
 }
 
@@ -138,33 +145,23 @@ interface SecretMove {
   secret: { name: string; value: string };
 }
 
-function moveSecret(sec: Secret, names: Names): SecretMove | string {
+function moveSecret(sec: Secret, names: Names, server: string): SecretMove | string {
   const s = sec.server;
   const [where, key] = sec.keys;
   const at = (...keys: Key[]): Key[] => [...s.path, ...keys];
   const pointer = sec.location.pointer;
-  const server = envName(s.name);
   const scheme = /^(Bearer|token)\s+(\S+)$/i.exec(sec.value.trim());
   if (/[\r\n]/.test(sec.value)) return "it spans several lines, so it cannot go in the secrets file";
+  if (hasReference(sec.value)) return "it sits next to or inside a variable reference. Take it out of the config and set the variable instead";
+  const inPlace = "it is part of a command, an argument or a URL. Pass it in env or a header if the server allows that, or use its OAuth sign-in";
 
   if (s.client === "codex") {
-    if (where === "env" && key) {
-      const name = names.pick([key], sec.value, true);
-      if (!name)
-        return /^[A-Za-z_][A-Za-z0-9_]*$/.test(key)
-          ? `${key} is already set to something else in your environment`
-          : `${key} is not a name a shell variable can have`;
-      return {
-        ops: [{ type: "remove", file: s.file, path: at("env", key), was: sec.value }, { type: "append", file: s.file, path: at("env_vars"), value: name }],
-        change: { where: pointer, from: `"${MASK}"`, to: `removed; env_vars = ["${name}"] passes $${name} through` },
-        secret: { name, value: sec.value },
-      };
-    }
+    if (where === "env" && key)
+      return `Codex passes a variable on only under its own name, and other tools may read ${key}. Start the server through a script that sets ${key} from ${envName(server, key)}, and list that name in env_vars`;
     const bearer = (where === "http_headers" && /^authorization$/i.test(key ?? "") && scheme?.[1]?.toLowerCase() === "bearer") || where === "bearer_token";
     if (bearer || (where === "http_headers" && key)) {
       const raw = bearer ? (where === "bearer_token" ? sec.value.trim() : scheme![2]!) : sec.value;
-      const name = names.pick([bearer ? `${server}_TOKEN` : `${server}_${key}`], raw);
-      if (!name) return "no free variable name";
+      const name = names.pick(server, bearer ? "TOKEN" : key!, raw);
       return {
         ops: [
           { type: "remove", file: s.file, path: at(...sec.keys), was: sec.value },
@@ -178,29 +175,56 @@ function moveSecret(sec: Secret, names: Names): SecretMove | string {
         secret: { name, value: raw },
       };
     }
-    return "only env and header values can be moved for you";
+    return inPlace;
   }
 
   const ref = REFERENCE[s.client];
-  if (!ref)
-    return s.client === "devin"
-      ? "--fix does not move Devin Desktop secrets yet; replace the value with an ${env:NAME} reference by hand"
-      : s.client === "antigravity"
-        ? "Antigravity documents no environment variable references in its config"
-        : `${CLIENT_NAMES[s.client]} does not read environment variables in its config`;
+  if (!ref) {
+    if (s.client === "devin") return "--fix does not move Devin Desktop secrets yet; replace the value with an ${env:NAME} reference by hand";
+    const why = s.client === "antigravity"
+      ? "Antigravity documents no environment variable references in its config"
+      : `${CLIENT_NAMES[s.client]} does not read environment variables in its config`;
+    return `${why}. Start the server through a script that sets the secret, or use its OAuth sign-in`;
+  }
   if ((where === s.envKey || where === "headers") && key) {
-    const [prefix, value, bases] = where === "headers" && scheme
-      ? [`${scheme[1]} `, scheme[2]!, [`${server}_TOKEN`]]
-      : ["", sec.value, where === s.envKey ? [key, `${server}_${key}`] : [`${server}_${key}`]];
-    const name = names.pick(bases, value);
-    if (!name) return "no free variable name";
+    const [prefix, value, suffix] = where === "headers" && scheme ? [`${scheme[1]} `, scheme[2]!, "TOKEN"] : ["", sec.value, key];
+    const name = names.pick(server, suffix, value);
     return {
       ops: [{ type: "set", file: s.file, path: at(where, key), value: `${prefix}${ref(name)}`, was: sec.value }],
       change: { where: pointer, from: `"${prefix}${MASK}"`, to: `"${prefix}${ref(name)}"` },
       secret: { name, value },
     };
   }
-  return "only env and header values can be moved for you";
+  return inPlace;
+}
+
+/** Finds saved secrets without the prefix and the scanned servers that still read each one. */
+function olderExports(d: Discovery, saved: Map<string, string>, names: Names, hide: (text: string) => string): OlderExport[] {
+  const leaves = (value: unknown, path: Key[]): { path: Key[]; text: string }[] =>
+    typeof value === "string" ? [{ path, text: value }]
+      : typeof value === "object" && value !== null ? Object.entries(value).flatMap(([k, v]) => leaves(v, [...path, k])) : [];
+  const servers = d.servers.map((server) => {
+    const data = d.files.find((f) => f.path === server.file)?.data;
+    return { server, texts: leaves(server.path.reduce<unknown>((node, key) => (isObject(node) ? node[key] : undefined), data), []) };
+  });
+  return [...saved].filter(([name]) => !name.startsWith(PREFIX)).map(([name, value]) => {
+    const reference = new RegExp(`\\$\\{(?:env:)?${name}(?::[-=]|\\})|\\{env:${name}\\}|\\$${name}(?!\\w)`);
+    const users: ServerEntry[] = [];
+    const passing: ServerEntry[] = [];
+    for (const { server, texts } of servers) {
+      const named = texts.filter((t) => t.text === name).map((t) => t.path[0]);
+      if (named.includes("env_vars") || (named.includes(server.argsKey) && !(name in server.env))) passing.push(server);
+      else if (named.some((key) => key === "bearer_token_env_var" || key === "env_http_headers") || texts.some((t) => reference.test(t.text))) users.push(server);
+    }
+    const owner = hide((users[0] ?? passing[0])?.name ?? "");
+    const own = `${envName(owner, "").slice(PREFIX.length)}_`;
+    return {
+      name,
+      rename: names.pick(owner, name.startsWith(own) ? name.slice(own.length) : name, value),
+      usedBy: [...new Set(users.map((s) => hide(serverLabel(s))))],
+      passedBy: [...new Set(passing.map((s) => hide(serverLabel(s))))],
+    };
+  });
 }
 
 async function currentVersion(fetcher: typeof fetch, registry: "npm" | "pypi", name: string, tag: string): Promise<string | null> {
@@ -219,6 +243,8 @@ async function currentVersion(fetcher: typeof fetch, registry: "npm" | "pypi", n
 async function pinPackage(s: ServerEntry, fetcher: typeof fetch): Promise<Fix | string | null> {
   const pkg = packageOf(s);
   if (!pkg || isPinned(pkg)) return null;
+  if (secretsOf(s).some((sec) => sec.location.pointer === argKeys(s, pkg.argIndex).reduce(pointerJoin, s.pointer)))
+    return "pin it by hand";
   const w = words(s).list;
   const launcher = basename(w[0] ?? "").replace(/\.(cmd|exe)$/i, "").toLowerCase();
   if (pkg.registry === "docker") return "pin an image digest or an exact tag by hand";
@@ -253,16 +279,17 @@ export async function planFixes(opts: PlanOptions, discovery?: Discovery): Promi
   const fish = profile?.path.endsWith(".fish") ?? false;
   const names = new Names(saved, opts.env);
   const secretFiles = new Set<string>();
+  const hide = maskerFor(d);
 
   for (const s of d.servers) {
     const secrets = secretsOf(s);
     if (secrets.length) {
       secretFiles.add(s.file);
-      if (!profile) manual.push({ severity: "high", subject: serverLabel(s), reason: "move its secrets into environment variables by hand" });
+      if (!profile) manual.push({ severity: "high", subject: serverLabel(s), reason: "move its secrets into environment variables by hand, under names no other tool reads" });
       else {
         const moves: SecretMove[] = [];
         for (const sec of secrets) {
-          let move = moveSecret(sec, names);
+          let move = moveSecret(sec, names, hide(s.name));
           if (typeof move !== "string" && fish && move.secret.value.includes("\\")) move = "it contains a backslash, which fish would read differently";
           if (typeof move === "string") manual.push({ severity: "high", subject: `${serverLabel(s)} ${sec.location.pointer}`, reason: move });
           else moves.push(move);
@@ -277,12 +304,12 @@ export async function planFixes(opts: PlanOptions, discovery?: Discovery): Promi
             changes: moves.map((m) => m.change),
             checked: true,
             ops: moves.flatMap((m) => m.ops),
-            secrets: moves.map((m) => m.secret).filter((x) => saved.get(x.name) !== x.value && opts.env[x.name] !== x.value),
+            secrets: moves.map((m) => m.secret).filter((x) => saved.get(x.name) !== x.value),
           });
         }
       }
     }
-    if (insecureHttpUrl(s.url))
+    if (insecureRemote(s))
       manual.push({ severity: "high", subject: `${serverLabel(s)} uses http://`, reason: "switch to https:// if the server offers it" });
     if (s.autoApproved.length)
       manual.push({ severity: "low", subject: `${serverLabel(s)} auto-approves ${s.autoApproved.length} tools`, reason: "keep only read-only tools on its list" });
@@ -326,7 +353,12 @@ export async function planFixes(opts: PlanOptions, discovery?: Discovery): Promi
 
   fixes.sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity]);
   manual.sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity]);
-  return { fixes, manual, secretsFile, profile, lookedUp };
+  for (const fix of fixes) {
+    fix.label = hide(fix.label);
+    fix.changes = fix.changes.map((c) => ({ where: hide(c.where), from: hide(c.from), to: hide(c.to) }));
+  }
+  for (const m of manual) [m.subject, m.reason] = [hide(m.subject), hide(m.reason)];
+  return { fixes, manual, secretsFile, profile, lookedUp, older: olderExports(d, saved, names, hide) };
 }
 
 function parentOf(data: unknown, path: Key[], create: boolean): Record<Key, unknown> | null {
@@ -341,14 +373,11 @@ function parentOf(data: unknown, path: Key[], create: boolean): Record<Key, unkn
 
 function applyToData(data: unknown, op: Exclude<Op, { type: "chmod" }>) {
   const last = op.path[op.path.length - 1]!;
-  const parent = parentOf(data, op.path, op.type === "set" || op.type === "append");
+  const parent = parentOf(data, op.path, op.type === "set");
   if (!parent) return;
   if (op.type === "set") parent[last] = op.value;
   else if (op.type === "remove") delete parent[last];
-  else if (op.type === "append") {
-    const list = Array.isArray(parent[last]) ? (parent[last] as unknown[]) : [];
-    if (!list.includes(op.value)) parent[last] = [...list, op.value];
-  } else if (Array.isArray(parent[last])) parent[last] = (parent[last] as unknown[]).filter((x) => x !== op.value);
+  else if (Array.isArray(parent[last])) parent[last] = (parent[last] as unknown[]).filter((x) => x !== op.value);
 }
 
 function editedText(file: string, text: string, ops: Exclude<Op, { type: "chmod" }>[]): string {
@@ -375,15 +404,11 @@ function editedText(file: string, text: string, ops: Exclude<Op, { type: "chmod"
     const formattingOptions = { insertSpaces: !indent.includes("\t"), tabSize: indent.includes("\t") ? 1 : indent.length };
     for (const op of ops) {
       let path = op.path;
-      let value: unknown = op.type === "set" ? op.value : undefined;
-      if (op.type === "remove-item" || op.type === "append") {
-        const list = (valueAt(parseConfig(file, body), path) ?? []) as unknown[];
-        if (op.type === "append") value = list.includes(op.value) ? list : [...list, op.value];
-        else {
-          const index = list.indexOf(op.value);
-          if (index === -1) continue;
-          path = [...path, index];
-        }
+      const value: unknown = op.type === "set" ? op.value : undefined;
+      if (op.type === "remove-item") {
+        const index = ((valueAt(parseConfig(file, body), path) ?? []) as unknown[]).indexOf(op.value);
+        if (index === -1) continue;
+        path = [...path, index];
       }
       body = applyEdits(body, modify(body, path, value, { formattingOptions }));
     }
@@ -485,6 +510,20 @@ export async function runFix(o: FixRun): Promise<number> {
   const before = auditDiscovery(d, o.home);
   const plan = await planFixes(o, d);
   if (plan.lookedUp) { out(s.dim(`Looked up the current version of ${plural(plan.lookedUp, "package")} on npm or PyPI.`)); out(); }
+  if (plan.older.length) {
+    const file = tildify(plan.secretsFile, o.home);
+    out(s.bold(`Older names in ${file} (${plan.older.length})`));
+    out(para("An earlier --fix saved these under names other tools may read. Your agents keep working with them, and --fix leaves them alone. To rename one, edit it by hand, then open a new terminal and restart your agents.", "  "));
+    for (const { name, rename, usedBy, passedBy } of plan.older) {
+      const steps = [
+        passedBy.length && `${listNames(passedBy)} ${passedBy.length === 1 ? "needs" : "need"} this exact name. Start the server through a script that sets it from ${rename}, and pass that name on instead.`,
+        usedBy.length && `rename it to ${rename} in that file and in ${listNames(usedBy)}.`,
+        !usedBy.length && !passedBy.length && "no config checked here refers to it. Delete its line once nothing else needs it.",
+      ].filter(Boolean);
+      out(para(`${s.sev("medium", "•")} ${name}: ${s.dim(steps.join(" "))}`, "    ").replace(/^ {4}/, "  "));
+    }
+    out();
+  }
   if (!plan.fixes.length && !plan.manual.length) { out(before.grade === null ? "No MCP servers found." : "Nothing to fix."); out(); return 0; }
 
   if (plan.fixes.length) {

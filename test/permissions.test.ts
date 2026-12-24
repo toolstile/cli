@@ -56,7 +56,7 @@ describe.skipIf(process.platform === "win32")("file permissions", () => {
     expect(secretWrites).toHaveLength(1);
     expect(secretWrites[0]!.mode).toBe(0o600);
     expect(statSync(secretsFile).mode & 0o777).toBe(0o600);
-    expect(read(secretsFile)).toContain(`export GITHUB_TOKEN='${GITHUB_TOKEN}'`);
+    expect(read(secretsFile)).toContain(`export TOOLSTILE_MCP_GH_GITHUB_TOKEN='${GITHUB_TOKEN}'`);
     expect(calls.some((c) => c.fn === "chmodSync" && c.path === secretsFile)).toBe(false);
 
     expect(calls.some((c) => c.fn === "copyFileSync")).toBe(false);
@@ -71,7 +71,7 @@ describe.skipIf(process.platform === "win32")("file permissions", () => {
   it("keeps a symlinked secrets.env pointing at its target and backs up a config byte for byte", async () => {
     const home = homeDir();
     const config = join(home, ".codex", "config.toml");
-    const original = Buffer.concat([Buffer.from("# caf"), Buffer.from([0xe9]), Buffer.from(` latin-1 comment\n[mcp_servers.gh]\ncommand = "gh-mcp"\n\n[mcp_servers.gh.env]\nGITHUB_TOKEN = "${GITHUB_TOKEN}"\n`)]);
+    const original = Buffer.concat([Buffer.from("# caf"), Buffer.from([0xe9]), Buffer.from(` latin-1 comment\n[mcp_servers.gh]\nurl = "https://gh.example.com/mcp"\n\n[mcp_servers.gh.http_headers]\nGITHUB_TOKEN = "${GITHUB_TOKEN}"\n`)]);
     mkdirSync(join(home, ".codex"), { recursive: true });
     writeFileSync(config, original, { mode: 0o600 });
     const dotfiles = join(home, "dotfiles", "secrets.env");
@@ -84,7 +84,7 @@ describe.skipIf(process.platform === "win32")("file permissions", () => {
     const result = applyFixes(plan, plan.fixes.filter((f) => f.rule === "plaintext-secret"), { home });
     expect(result.failed).toEqual([]);
     expect(lstatSync(secretsFile).isSymbolicLink()).toBe(true);
-    expect(read(dotfiles)).toContain(`export GITHUB_TOKEN='${GITHUB_TOKEN}'`);
+    expect(read(dotfiles)).toContain(`export TOOLSTILE_MCP_GH_GITHUB_TOKEN='${GITHUB_TOKEN}'`);
     expect(statSync(dotfiles).mode & 0o777).toBe(0o600);
     const [backup] = readdirSync(result.backups!);
     expect(readFileSync(join(result.backups!, backup!))).toEqual(original);
