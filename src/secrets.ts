@@ -169,7 +169,7 @@ export function findSecret(key: string, value: string): Hit | null {
   }
   if (!SECRET_KEY.test(key) || NOT_SECRET_KEY.test(key)) return null;
   const literal = longest(v);
-  if (literal.length < 8 || PLACEHOLDER.test(literal) || /\s/.test(literal)) return null;
+  if (literal.length < 8 || PLACEHOLDER.test(literal) || FILLER.test(literal) || /\s/.test(literal)) return null;
   if (/^\d+$/.test(literal) || /^(\/|~\/|\.\/|[A-Za-z]:\\)/.test(literal)) return null;
   return { label: "credential", parts: [literal] };
 }
@@ -209,7 +209,7 @@ function embeddedHit(text: string): Hit | null {
 }
 
 function argHit(arg: string, prev: string | undefined): Hit | null {
-  if (/\s/.test(arg) && /^(-[a-z]*c|\/[ck])$/i.test(prev ?? "")) return findArgSecrets(splitCommand(arg))[0]?.hit ?? embeddedHit(arg);
+  if (/\s/.test(arg) && /^(-[a-z]*c|\/[ck])$/i.test(prev ?? "")) return findCommandSecret(arg) ?? embeddedHit(arg);
   const flag = /^--?([A-Za-z0-9_-]+)$/.exec(prev ?? "")?.[1];
   const header = /^(?:--?(?:[\w-]+-)?headers?=|-H=?)([^]+)$/.exec(arg)?.[1]
     ?? ((flag && /^(H|(.+-)?headers?)$/.test(flag)) || /^(proxy-)?authorization\s*[:=]/i.test(arg) ? arg : null);
@@ -230,14 +230,24 @@ export const findArgSecrets = (args: string[]): { index: number; hit: Hit }[] =>
 export const splitCommand = (text: string) =>
   (text.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) ?? []).map((word) => word.replace(/"([^"]*)"|'([^']*)'/g, "$1$2"));
 
+/** The secrets of a whole command line as one hit, since they share one place in the config. */
+export function findCommandSecret(text: string): Hit | null {
+  const hits = findArgSecrets(splitCommand(text)).map(({ hit }) => hit);
+  return hits.length ? { label: hits[0]!.label, parts: [...new Set(hits.flatMap((hit) => hit.parts))] } : null;
+}
+
 export const MASK = "••••";
+
+/** Default passwords that are also everyday words in server and package names. */
+const COMMON_WORD = /^(postgres|postgresql|mysql|mariadb|mongo|mongodb|redis|rabbitmq|admin|root|guest|user|pass|password|secret|test|example|mcp)$/i;
 
 /** Hides secrets that end up in text built from a config, such as a package name read from the wrong argument. */
 export function masker(secrets: Iterable<string>): (text: string) => string {
-  const known = [...new Set(secrets)].filter((s) => s.length >= 20 || (s.length >= 8 && /\d/.test(s))).sort((a, b) => b.length - a.length);
+  const known = [...new Set(secrets)].filter((s) => s.length >= 3 && !COMMON_WORD.test(s)).sort((a, b) => b.length - a.length);
+  const exact = known.map((s) => {
+    const literal = s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(s.length < 8 ? `(?<!\\w)${literal}(?!\\w)` : literal, "g");
+  });
   const patterns = PATTERNS.map(([re]) => new RegExp(re.source, `${re.flags}g`));
-  return (text) => {
-    for (const secret of known) text = text.split(secret).join(MASK);
-    return patterns.reduce((out, re) => out.replace(re, MASK), text);
-  };
+  return (text) => [...exact, ...patterns].reduce((out, re) => out.replace(re, MASK), text);
 }

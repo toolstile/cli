@@ -226,6 +226,14 @@ describe("audit --fix", () => {
     expect(text).not.toContain(GITHUB_TOKEN);
   });
 
+  it("hides a secret that is also the server's name in the list of changes", async () => {
+    const home = homeDir();
+    put(join(home, ".cursor", "mcp.json"), { mcpServers: { allletterpass: { command: "x", args: ["--token", "allletterpass"], env: { API_TOKEN: "allletterpass" } } } }, 0o600);
+    const plan = await planFixes(opts(home));
+    expect([plan.fixes.length, plan.manual.length]).toEqual([1, 1]);
+    expect(JSON.stringify([plan.fixes.map((f) => [f.label, f.changes]), plan.manual, plan.fixes[0]!.secrets[0]!.name])).not.toMatch(/allletterpass/i);
+  });
+
   it("never looks up or prints a secret read as a package name", async () => {
     const home = homeDir();
     put(join(home, ".cursor", "mcp.json"), { mcpServers: { x: { command: "npx", args: ["--token", "hunter-value-42", "x-mcp@1.0.0"] } } }, 0o600);

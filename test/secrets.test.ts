@@ -59,7 +59,7 @@ describe("secrets in arguments, URLs and defaults", () => {
     ["placeholders", {
       command: "x",
       args: ["--header", "Authorization: Bearer <your-token>", "--header", "X-Api-Key: YOUR_API_KEY", `${REMOTE}?api_key=YOUR_API_KEY`, `${REMOTE}/s/xxxxxxxxxxxxxxxxxxxx`],
-      env: { T: `\${T:-ghp_${"x".repeat(36)}}`, API_TOKEN: "${API_TOKEN:-changeme}" },
+      env: { T: `\${T:-ghp_${"x".repeat(36)}}`, API_TOKEN: "${API_TOKEN:-changeme}", MY_TOKEN: `\${MY_TOKEN:-ghp_${"x".repeat(36)}}`, X_KEY: "sk-your-api-key" },
     }],
     ["public IDs", {
       command: "x",
@@ -79,6 +79,19 @@ describe("secrets in arguments, URLs and defaults", () => {
     expect(result.findings.map((f) => [f.locations.length, f.weight])).toEqual([[2, 10]]);
   });
 
+  it.each(["allletterpass", "s3cret", "hunter"])("hides %s when it is also the server's name", (secret) => {
+    const home = homeDir();
+    put(join(home, ".cursor", "mcp.json"), { mcpServers: { [secret]: { command: "npx", args: ["db-mcp"], env: { DB: `postgres://app:${secret}@db.example.com/app` } } } }, 0o600);
+    const result = audit({ home, cwd: null, platform: "darwin", env: {} });
+    expect(result.findings.map((f) => f.rule)).toEqual(["plaintext-secret", "unpinned-package"]);
+    expect(renderJson(result) + renderReport(result, home, style(false))).not.toContain(secret);
+  });
+
+  it("keeps names readable when the password is a default such as postgres", () => {
+    const { out } = check({ command: "npx", args: ["server-postgres"], env: { DB: "postgres://postgres:postgres@localhost/db" } });
+    expect(out).toContain("server-postgres");
+  });
+
   it("hides a secret that is read as an image name", () => {
     const { out } = check({ command: "docker", args: ["run", "--registry-token", "hunter-value-42", "acme/mcp:1.0.0"] });
     expect(out).toContain("Plaintext secrets");
@@ -91,6 +104,8 @@ describe("http servers behind mcp-remote", () => {
     ["arguments", remote("http://mcp.example.com/sse", "--allow-http"), "args[2]"],
     ["a Windows wrapper", { command: "cmd", args: ["/c", "npx", "mcp-remote@0.1.30", "http://mcp.example.com/sse"] }, "args[3]"],
     ["a script path", { command: "node", args: ["/opt/node_modules/mcp-remote/dist/proxy.js", "http://mcp.example.com/sse"] }, "args[1]"],
+    ["a shell script", { command: "sh", args: ["-c", "cd /srv && exec npx mcp-remote@0.1.30 'http://mcp.example.com/sse' --allow-http"] }, "args[1]"],
+    ["a shell command string", { command: 'bash -lc "npx mcp-remote@0.1.30 http://mcp.example.com/sse"' }, "command"],
     ["a command string", { command: "npx mcp-remote@0.1.30 http://mcp.example.com/sse" }, "command"],
     ["a default", remote("${MCP_URL:-http://mcp.example.com/sse}"), "args[2]"],
   ])("reports %s", (_name, server, pointer) => {
@@ -123,6 +138,8 @@ describe("container options", () => {
       expect(risky.map((f) => f.note), command).toEqual([note]);
     }
   });
+  it("reads a container started from a shell script", () =>
+    expect(check({ command: "bash", args: ["-c", `podman pull ${image} && FOO=1 exec podman run -i --network host ${image}`] }).found).toEqual(["privileged-container args"]));
   it.each([
     [["--network", "bridge", image]],
     [["--network", "host-only", "--name", "host", image]],

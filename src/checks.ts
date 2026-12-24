@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { posix, win32 } from "node:path";
-import { findArgSecrets, findSecret, findUrlSecret, type Hit, MASK, masker, resolved, splitCommand } from "./secrets.js";
+import { findArgSecrets, findCommandSecret, findSecret, findUrlSecret, type Hit, MASK, masker, resolved, splitCommand } from "./secrets.js";
 import { isLoopback } from "./servers.js";
 import { argKeys, CLIENT_NAMES, pointerJoin, type Discovery } from "./sources.js";
 import type { ClientId, Finding, Location, ServerEntry } from "./types.js";
@@ -41,14 +41,13 @@ export function secretsOf(s: ServerEntry): Secret[] {
   for (const [k, v] of Object.entries(s.headers)) add(v, findSecret(k, v), s.headerKeys[k] ?? "headers", k);
   for (const [k, v] of Object.entries(s.extraSecrets)) add(v, findSecret(k, v), k);
   for (const { index, hit } of findArgSecrets(s.args)) add(s.args[index]!, hit, ...argKeys(s, index));
-  if (!s.args.length && s.command && /\s/.test(s.command.trim())) add(s.command, findArgSecrets(splitCommand(s.command))[0]?.hit, "command");
+  if (!s.args.length && s.command && /\s/.test(s.command.trim())) add(s.command, findCommandSecret(s.command), "command");
   if (s.url) add(s.url, findUrlSecret(s.url), "url");
   return out;
 }
 
 const LAUNCHERS: Record<string, "npm" | "pypi"> = { npx: "npm", bunx: "npm", pnpx: "npm", uvx: "pypi" };
 const base = (p: string) => win32.basename(posix.basename(p)).replace(/\.(cmd|exe)$/i, "");
-const split = (text: string) => text.trim().split(/\s+/).filter(Boolean);
 const WSL_VALUED = new Set(["-d", "--distribution", "--distribution-id", "-u", "--user", "--cd", "--shell-type"]);
 
 function afterWrapper(list: string[], start: number): number {
@@ -74,7 +73,7 @@ function afterWrapper(list: string[], start: number): number {
 export function words(s: ServerEntry): { list: string[]; arg: number[] } {
   if (!s.command) return { list: [], arg: [] };
   const oneString = s.args.length === 0 && /\s/.test(s.command.trim());
-  let list = oneString ? split(s.command) : [s.command, ...s.args];
+  let list = oneString ? splitCommand(s.command) : [s.command, ...s.args];
   let arg = oneString ? list.map(() => -1) : list.map((_, i) => i - 1);
   for (;;) {
     const start = afterWrapper(list, 0);
@@ -83,11 +82,24 @@ export function words(s: ServerEntry): { list: string[]; arg: number[] } {
     arg = arg.slice(start);
     if (list.length === 1 && /\s/.test(list[0]!.trim())) {
       const from = arg[0]!;
-      list = split(list[0]!);
+      list = splitCommand(list[0]!);
       arg = list.map(() => from);
     }
   }
   return { list, arg };
+}
+
+/** The commands a server runs: its own, or each one in the script it gives to a shell with -c. */
+function commandsOf(s: ServerEntry): { list: string[]; arg: number[] }[] {
+  const { list, arg } = words(s);
+  const script = /^(ba|z|da|k)?sh$/i.test(base(list[0] ?? "")) ? list.findIndex((w) => /^-[a-z]*c$/.test(w)) + 1 : 0;
+  if (!script || !list[script]) return [{ list, arg }];
+  return list[script]!.split(/&&|\|\||[;|\n]/).map((part) => {
+    const all = splitCommand(part);
+    const start = all.findIndex((w) => !/^(exec|command|env|sudo|nohup)$|^[A-Za-z_]\w*=/.test(w));
+    const own = start === -1 ? [] : all.slice(start);
+    return { list: own, arg: own.map(() => arg[script]!) };
+  });
 }
 
 interface Package {
@@ -183,12 +195,14 @@ function insecureHttpUrl(url: string): URL | null {
 export function insecureRemote(s: ServerEntry): { host: string; keys: string[] } | null {
   const own = s.url && insecureHttpUrl(resolved(s.url));
   if (own) return { host: own.host, keys: ["url"] };
-  const { list, arg } = words(s);
-  const bridge = list.findIndex((w) => /(^|[\\/])mcp-remote(@[^\\/]*|\.cmd|[\\/].*)?$/.test(w));
-  if (bridge === -1) return null;
-  const target = list.findIndex((w, i) => i > bridge && /^["']?https?:\/\//i.test(resolved(w)));
-  const url = target === -1 ? null : insecureHttpUrl(resolved(list[target]!).replace(/^["']|["']$/g, ""));
-  return url && { host: url.host, keys: arg[target]! >= 0 ? argKeys(s, arg[target]!) : ["command"] };
+  for (const { list, arg } of commandsOf(s)) {
+    const bridge = list.findIndex((w) => /(^|[\\/])mcp-remote(@[^\\/]*|\.cmd|[\\/].*)?$/.test(w));
+    if (bridge === -1) continue;
+    const target = list.findIndex((w, i) => i > bridge && /^https?:\/\//i.test(resolved(w)));
+    const url = target === -1 ? null : insecureHttpUrl(resolved(list[target]!));
+    if (url) return { host: url.host, keys: arg[target]! >= 0 ? argKeys(s, arg[target]!) : ["command"] };
+  }
+  return null;
 }
 
 const CONTAINER_SWITCHES = new Set([
@@ -197,8 +211,7 @@ const CONTAINER_SWITCHES = new Set([
 ]);
 
 /** The options before the image of a `docker run` or `podman run`, each with its value. */
-function containerOptions(s: ServerEntry): [name: string, value: string | null][] {
-  const [command, ...rest] = words(s).list;
+function containerOptions([command, ...rest]: string[]): [name: string, value: string | null][] {
   if (!/^(docker|podman)$/i.test(base(command ?? ""))) return [];
   const out: [string, string | null][] = [];
   let running = false;
@@ -225,7 +238,7 @@ function containerOptions(s: ServerEntry): [name: string, value: string | null][
 }
 
 function containerRisks(s: ServerEntry): string[] {
-  const risks = containerOptions(s).flatMap(([name, value]) => {
+  const risks = commandsOf(s).flatMap(({ list }) => containerOptions(list)).flatMap(([name, value]) => {
     if (name === "--privileged") return value && /^(false|0|f)$/i.test(value) ? [] : [name];
     if (name === "--net" || name === "--network") return /^(name=)?host([:,]|$)/.test(value ?? "") ? [`${name}=host`] : [];
     if (name !== "-v" && name !== "--volume" && name !== "--mount") return [];

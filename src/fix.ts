@@ -357,7 +357,7 @@ export async function planFixes(opts: PlanOptions, discovery?: Discovery): Promi
     fix.label = hide(fix.label);
     fix.changes = fix.changes.map((c) => ({ where: hide(c.where), from: hide(c.from), to: hide(c.to) }));
   }
-  for (const m of manual) m.subject = hide(m.subject);
+  for (const m of manual) [m.subject, m.reason] = [hide(m.subject), hide(m.reason)];
   return { fixes, manual, secretsFile, profile, lookedUp, older: olderExports(d, saved, names, hide) };
 }
 
