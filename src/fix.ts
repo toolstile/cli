@@ -3,14 +3,14 @@ import { basename, dirname, join } from "node:path";
 import { applyEdits, modify } from "jsonc-parser";
 import { stringify as stringifyToml } from "smol-toml";
 import { withoutTomlTable } from "./agents.js";
-import { groupBy, insecureRemote, isPinned, packageOf, posixQuote, type Secret, secretsOf, serverLabel, SEVERITY_ORDER, shellPath, words } from "./checks.js";
+import { groupBy, insecureRemote, isPinned, maskerFor, packageOf, posixQuote, type Secret, secretsOf, serverLabel, SEVERITY_ORDER, shellPath, words } from "./checks.js";
 import { atomicWrite, fileText, updateText, writeText } from "./file-lock.js";
 import { audit, auditDiscovery } from "./index.js";
 import { canonical, isObject, jsonIndent } from "./json.js";
 import { parseConfig } from "./parse.js";
 import { checklist, type PromptInput, type PromptOutput } from "./prompt.js";
 import { layout, listNames, plural, type Style, tildify } from "./report.js";
-import { hasReference, MASK, masker } from "./secrets.js";
+import { hasReference, MASK } from "./secrets.js";
 import { argKeys, CLIENT_NAMES, discover, type Discovery, pointerJoin, type ScanOptions } from "./sources.js";
 import { stateDir } from "./state.js";
 import type { ClientId, ServerEntry, Severity } from "./types.js";
@@ -279,7 +279,7 @@ export async function planFixes(opts: PlanOptions, discovery?: Discovery): Promi
   const fish = profile?.path.endsWith(".fish") ?? false;
   const names = new Names(saved, opts.env);
   const secretFiles = new Set<string>();
-  const hide = masker(d.servers.flatMap(secretsOf).flatMap((sec) => sec.parts));
+  const hide = maskerFor(d);
 
   for (const s of d.servers) {
     const secrets = secretsOf(s);

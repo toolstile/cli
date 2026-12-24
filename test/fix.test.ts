@@ -234,6 +234,14 @@ describe("audit --fix", () => {
     expect(JSON.stringify([plan.fixes.map((f) => [f.label, f.changes]), plan.manual, plan.fixes[0]!.secrets[0]!.name])).not.toMatch(/allletterpass/i);
   });
 
+  it("hides a short secret inside a longer server name in the list of changes", async () => {
+    const home = homeDir();
+    put(join(home, ".cursor", "mcp.json"), { mcpServers: { prod_s3cret: { command: "npx", args: ["-y", "gh-mcp"], env: { DB: "postgres://app:s3cret@h/db" } } } }, 0o600);
+    const plan = await planFixes(opts(home));
+    expect(plan.fixes).toHaveLength(2);
+    expect(JSON.stringify([plan.fixes.map((f) => [f.label, f.changes, f.secrets.map((x) => x.name)]), plan.manual])).not.toMatch(/s3cret/i);
+  });
+
   it("never looks up or prints a secret read as a package name", async () => {
     const home = homeDir();
     put(join(home, ".cursor", "mcp.json"), { mcpServers: { x: { command: "npx", args: ["--token", "hunter-value-42", "x-mcp@1.0.0"] } } }, 0o600);

@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { posix, win32 } from "node:path";
-import { findArgSecrets, findCommandSecret, findSecret, findUrlSecret, type Hit, MASK, masker, resolved, splitCommand } from "./secrets.js";
+import { findArgSecrets, findCommandSecret, findSecret, findUrlSecret, type Hit, MASK, masker, resolved } from "./secrets.js";
 import { isLoopback } from "./servers.js";
+import { splitCommand, splitScript, unquoted } from "./shell.js";
 import { argKeys, CLIENT_NAMES, pointerJoin, type Discovery } from "./sources.js";
 import type { ClientId, Finding, Location, ServerEntry } from "./types.js";
 
@@ -89,17 +90,34 @@ export function words(s: ServerEntry): { list: string[]; arg: number[] } {
   return { list, arg };
 }
 
-/** The commands a server runs: its own, or each one in the script it gives to a shell with -c. */
-function commandsOf(s: ServerEntry): { list: string[]; arg: number[] }[] {
-  const { list, arg } = words(s);
-  const script = /^(ba|z|da|k)?sh$/i.test(base(list[0] ?? "")) ? list.findIndex((w) => /^-[a-z]*c$/.test(w)) + 1 : 0;
-  if (!script || !list[script]) return [{ list, arg }];
-  return list[script]!.split(/&&|\|\||[;|\n]/).map((part) => {
-    const all = splitCommand(part);
-    const start = all.findIndex((w) => !/^(exec|command|env|sudo|nohup)$|^[A-Za-z_]\w*=/.test(w));
-    const own = start === -1 ? [] : all.slice(start);
-    return { list: own, arg: own.map(() => arg[script]!) };
-  });
+interface Command { list: string[]; arg: number[]; }
+
+const SHELL = /^(ba|z|da|k|fi)?sh$/i;
+
+/**
+ * What a server runs: its own command first, then the commands of each script it gives to a shell with -c.
+ * `unsplit` holds the scripts that cannot be split with certainty, to be looked through as text.
+ */
+function commandsOf(s: ServerEntry): { own: Command; scripted: Command[]; unsplit: { text: string; arg: number }[] } {
+  const own = words(s);
+  const scripted: Command[] = [];
+  const unsplit: { text: string; arg: number }[] = [];
+  const read = ({ list, arg }: Command) => {
+    const shell = list.findIndex((w) => SHELL.test(base(w)));
+    const flag = shell === -1 ? -1 : list.findIndex((w, i) => i > shell && /^-[a-z]*c$/.test(w));
+    const text = flag === -1 ? undefined : list[flag + 1];
+    if (!text) return;
+    const at = arg[flag + 1]!;
+    const { commands, certain } = splitScript(text);
+    if (!certain) unsplit.push({ text: unquoted(text), arg: at });
+    for (const words of commands) {
+      const command = { list: words, arg: words.map(() => at) };
+      scripted.push(command);
+      read(command);
+    }
+  };
+  read(own);
+  return { own, scripted, unsplit };
 }
 
 interface Package {
@@ -195,16 +213,24 @@ function insecureHttpUrl(url: string): URL | null {
 export function insecureRemote(s: ServerEntry): { host: string; keys: string[] } | null {
   const own = s.url && insecureHttpUrl(resolved(s.url));
   if (own) return { host: own.host, keys: ["url"] };
-  for (const { list, arg } of commandsOf(s)) {
+  const { own: command, scripted, unsplit } = commandsOf(s);
+  const keysOf = (index: number) => (index >= 0 ? argKeys(s, index) : ["command"]);
+  for (const { list, arg } of [command, ...scripted]) {
     const bridge = list.findIndex((w) => /(^|[\\/])mcp-remote(@[^\\/]*|\.cmd|[\\/].*)?$/.test(w));
     if (bridge === -1) continue;
     const target = list.findIndex((w, i) => i > bridge && /^https?:\/\//i.test(resolved(w)));
     const url = target === -1 ? null : insecureHttpUrl(resolved(list[target]!));
-    if (url) return { host: url.host, keys: arg[target]! >= 0 ? argKeys(s, arg[target]!) : ["command"] };
+    if (url) return { host: url.host, keys: keysOf(arg[target]!) };
+  }
+  for (const { text, arg } of unsplit) {
+    if (!/\bmcp-remote\b/.test(text)) continue;
+    const url = [...text.matchAll(/http:\/\/[^\s`;|&<>()]+/gi)].map(([u]) => insecureHttpUrl(resolved(u))).find((u) => u !== null);
+    if (url) return { host: url.host, keys: keysOf(arg) };
   }
   return null;
 }
 
+const CONTAINER = /^(docker|podman)$/i;
 const CONTAINER_SWITCHES = new Set([
   "--detach", "--disable-content-trust", "--env-host", "--help", "--init", "--interactive", "--no-healthcheck", "--no-hosts", "--no-hostname",
   "--oom-kill-disable", "--privileged", "--publish-all", "--quiet", "--read-only", "--replace", "--rm", "--rmi", "--sig-proxy", "--tty", "--use-api-socket",
@@ -212,7 +238,7 @@ const CONTAINER_SWITCHES = new Set([
 
 /** The options before the image of a `docker run` or `podman run`, each with its value. */
 function containerOptions([command, ...rest]: string[]): [name: string, value: string | null][] {
-  if (!/^(docker|podman)$/i.test(base(command ?? ""))) return [];
+  if (!CONTAINER.test(base(command ?? ""))) return [];
   const out: [string, string | null][] = [];
   let running = false;
   for (let i = 0; i < rest.length; i++) {
@@ -238,12 +264,22 @@ function containerOptions([command, ...rest]: string[]): [name: string, value: s
 }
 
 function containerRisks(s: ServerEntry): string[] {
-  const risks = commandsOf(s).flatMap(({ list }) => containerOptions(list)).flatMap(([name, value]) => {
+  const { own, scripted, unsplit } = commandsOf(s);
+  const runs = [own.list, ...scripted.map(({ list }) => list.slice(Math.max(0, list.findIndex((w) => CONTAINER.test(base(w))))))];
+  const risks = runs.flatMap(containerOptions).flatMap(([name, value]) => {
     if (name === "--privileged") return value && /^(false|0|f)$/i.test(value) ? [] : [name];
     if (name === "--net" || name === "--network") return /^(name=)?host([:,]|$)/.test(value ?? "") ? [`${name}=host`] : [];
     if (name !== "-v" && name !== "--volume" && name !== "--mount") return [];
     return /docker\.sock\b/.test(value ?? "") ? ["the Docker socket"] : /podman\.sock\b/.test(value ?? "") ? ["the Podman socket"] : [];
   });
+  for (const { text } of unsplit) {
+    if (!/\b(docker|podman)\b[^]*\brun\b/i.test(text)) continue;
+    if (/--privileged(?!=(?:false|0|f)\b)(?![\w-])/i.test(text)) risks.push("--privileged");
+    const network = /(--net(?:work)?)[=\s]+(?:name=)?host(?![\w.-])/.exec(text);
+    if (network) risks.push(`${network[1]}=host`);
+    const socket = /\b(docker|podman)\.sock\b/.exec(text);
+    if (socket) risks.push(socket[1] === "docker" ? "the Docker socket" : "the Podman socket");
+  }
   return [...new Set(risks)];
 }
 
@@ -306,6 +342,15 @@ export const shellQuote = (value: string) => (/^[\w@%+=:,./-]+$/.test(value) ? v
 
 export function shellPath(path: string, home: string): string {
   return home && path.startsWith(home + "/") ? `~/${shellQuote(path.slice(home.length + 1))}` : shellQuote(path);
+}
+
+/** Hides the config's secrets in names and values the results repeat from it. */
+export function maskerFor(d: Discovery): (text: string) => string {
+  const names = d.servers.flatMap((s) => {
+    const pkg = packageOf(s);
+    return [...s.path, s.name, ...Object.keys(s.env), ...Object.keys(s.headers), ...s.autoApproved, ...(pkg ? [pkg.name, pkg.version ?? ""] : [])];
+  });
+  return masker(d.servers.flatMap(secretsOf).flatMap((s) => s.parts), [...names, ...d.approvals.map((a) => a.subject)]);
 }
 
 export function runChecks(d: Discovery, home: string): Finding[] {
@@ -485,7 +530,7 @@ export function runChecks(d: Discovery, home: string): Finding[] {
     });
   }
 
-  const hide = masker(secrets.flatMap((s) => s.parts));
+  const hide = maskerFor(d);
   return findings.map((f) => ({
     ...f,
     title: hide(f.title), subject: hide(f.subject), note: hide(f.note), detail: hide(f.detail), fix: hide(f.fix),

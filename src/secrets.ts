@@ -1,3 +1,5 @@
+import { splitCommand, splitScript } from "./shell.js";
+
 /** Secret detection. Values are only classified here; callers never print them. `parts` hold the secret text itself, for hashing and masking. */
 
 const PATTERNS: [RegExp, string][] = [
@@ -28,6 +30,8 @@ const PATTERNS: [RegExp, string][] = [
   [/\b[a-z][a-z0-9+.-]*:\/\/[^\s:/@]+:([^\s@/]{3,})@/i, "password in connection string"],
 ];
 
+const ALL_PATTERNS = PATTERNS.map(([re, label]) => [new RegExp(re.source, `${re.flags}g`), label] as const);
+
 const SECRET_KEY =
   /(token|secret|passw(or)?d|passwd|api[_-]?key|apikey|access[_-]?key|private[_-]?key|client[_-]?secret|credential|auth|bearer|session|cookie|\bpat\b|_pat$|^pat_|(^|[_-])key$)/i;
 const NOT_SECRET_KEY =
@@ -37,6 +41,12 @@ const PLACEHOLDER =
 const FILLER = /x{8,}|\*{4,}|\.{3}|<[^>]*>|\byour[-_]/i;
 
 export interface Hit { label: string; parts: string[]; }
+
+/** One hit for all secrets found in one place: the first label, and every secret so each can be hidden. */
+function merge(hits: (Hit | null)[]): Hit | null {
+  const found = hits.filter((hit) => hit !== null);
+  return found.length ? { label: found[0]!.label, parts: [...new Set(found.flatMap((hit) => hit.parts))] } : null;
+}
 
 /** Stands in for a variable reference, so the text around it can be checked on its own. */
 const REF = "\0";
@@ -61,16 +71,15 @@ function resolve(value: string): { text: string; defaults: [name: string, value:
 export const resolved = (value: string) => resolve(value).text;
 export const hasReference = (value: string) => value.trim() !== resolved(value);
 
-const longest = (text: string) => text.split(REF).reduce((a, b) => (b.length > a.length ? b : a), "");
+/** The written-out pieces of a resolved value, longest first. */
+const literals = (text: string) => text.split(REF).sort((a, b) => b.length - a.length);
+const partsOf = (text: string) => literals(text).filter((part, i) => i === 0 || part.length >= 3);
 
 function matchPattern(value: string): Hit | null {
-  for (const [re, label] of PATTERNS) {
-    const m = re.exec(value);
-    if (!m) continue;
+  return merge(ALL_PATTERNS.flatMap(([re, label]) => [...value.matchAll(re)].map((m) => {
     const part = m[1] ?? m[0];
-    if (!part.includes(REF) && !FILLER.test(part)) return { label, parts: [part] };
-  }
-  return null;
+    return part.includes(REF) || FILLER.test(part) ? null : { label, parts: [part] };
+  })));
 }
 
 const wordsOf = (name: string) => name.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
@@ -89,12 +98,12 @@ function nameStrength(name: string): "secret" | "maybe" | null {
   return last === "cookie" ? "maybe" : null;
 }
 
-function namedSecret(name: string, text: string): string | null {
+function namedSecret(name: string, text: string, label = "credential"): Hit | null {
   const strength = nameStrength(name);
-  const value = longest(text);
+  const value = literals(text)[0]!;
   if (!strength || value.length < 8 || PLACEHOLDER.test(value) || FILLER.test(value)) return null;
   if (/^\d+$/.test(value) || /^(\/|~\/|\.\/|[A-Za-z]:\\|https?:\/\/)/i.test(value)) return null;
-  return strength === "secret" || (/\d/.test(value) && /[a-z]/i.test(value)) ? value : null;
+  return strength === "secret" || (/\d/.test(value) && /[a-z]/i.test(value)) ? { label, parts: partsOf(text) } : null;
 }
 
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -136,49 +145,43 @@ function urlHit(url: string): Hit | null {
   for (const pair of `${query ?? ""}&${hash ?? ""}`.split("&")) {
     const eq = pair.indexOf("=");
     if (eq < 1) continue;
-    const secret = namedSecret(decode(pair.slice(0, eq)), decode(pair.slice(eq + 1)));
-    if (secret) found.push({ label: "credential in URL query", parts: [secret, pair.slice(eq + 1)] });
+    const hit = namedSecret(decode(pair.slice(0, eq)), decode(pair.slice(eq + 1)), "credential in URL query");
+    if (hit) found.push({ label: hit.label, parts: [...hit.parts, ...partsOf(pair.slice(eq + 1))] });
   }
   const host = authority!.slice(at + 1).replace(/:\d+$/, "");
   const inPath = pathSecrets(host, path!);
   if (inPath.length) found.push({ label: "credential in URL path", parts: inPath.flatMap((p) => [p, decode(p)]) });
-  return found.length ? { label: found[0]!.label, parts: [...new Set(found.flatMap((f) => f.parts))] } : null;
+  return merge(found);
 }
 
-const defaultHit = (defaults: [string, string][]): Hit | null => {
-  for (const [name, value] of defaults) {
-    const secret = namedSecret(name, value);
-    if (secret) return { label: "credential", parts: [secret] };
-  }
-  return null;
-};
+const defaultHit = (defaults: [string, string][]) => merge(defaults.map(([name, value]) => namedSecret(name, value)));
 
 /** The first secret in a named value, such as an environment variable or header. */
 export function findSecret(key: string, value: string): Hit | null {
   const { text: v, defaults } = resolve(value);
   if (!v || v === REF) return null;
-  if (/^(https?|wss?):\/\//i.test(v)) return urlHit(v) ?? defaultHit(defaults);
-  const known = matchPattern(v) ?? defaultHit(defaults);
+  if (/^(https?|wss?):\/\//i.test(v)) return merge([urlHit(v), defaultHit(defaults)]);
+  const known = merge([matchPattern(v), defaultHit(defaults)]);
   if (known) return known;
 
   if (/^authorization$/i.test(key) || /^(Bearer|Basic|token)\s+\S{8,}$/i.test(v)) {
     const secret = v.replace(/^[A-Za-z][\w-]*\s+/, "");
-    const literal = longest(secret);
+    const literal = literals(secret)[0]!;
     const quiet = PLACEHOLDER.test(literal) || FILLER.test(literal) || /^(Bearer|Basic|token)$/i.test(literal) || (secret.includes(REF) && literal.length < 8);
-    return quiet ? null : { label: "authorization header", parts: [literal] };
+    return quiet ? null : { label: "authorization header", parts: partsOf(secret) };
   }
   if (!SECRET_KEY.test(key) || NOT_SECRET_KEY.test(key)) return null;
-  const literal = longest(v);
+  const literal = literals(v)[0]!;
   if (literal.length < 8 || PLACEHOLDER.test(literal) || FILLER.test(literal) || /\s/.test(literal)) return null;
   if (/^\d+$/.test(literal) || /^(\/|~\/|\.\/|[A-Za-z]:\\)/.test(literal)) return null;
-  return { label: "credential", parts: [literal] };
+  return { label: "credential", parts: partsOf(v) };
 }
 
 export const classify = (key: string, value: string) => findSecret(key, value)?.label ?? null;
 
 export function findUrlSecret(url: string): Hit | null {
   const { text, defaults } = resolve(url);
-  return urlHit(text) ?? defaultHit(defaults);
+  return merge([urlHit(text), defaultHit(defaults)]);
 }
 
 function headerHit(text: string): Hit | null {
@@ -189,35 +192,27 @@ function headerHit(text: string): Hit | null {
     const m = /^\s*([\w-]+)\s*[:=]\s*([^]*)$/.exec(text);
     if (m) headers = [[m[1]!, m[2]!]];
   }
-  for (const [name, value] of headers) {
-    if (typeof value !== "string") continue;
-    const hit = findSecret(/^(proxy-)?authorization$/i.test(name) ? "authorization" : "", value);
-    if (hit) return hit;
-    const secret = namedSecret(name, resolve(value).text);
-    if (secret) return { label: "credential in header", parts: [secret] };
-  }
-  return null;
+  return merge(headers.map(([name, value]) => typeof value !== "string" ? null : (
+    findSecret(/^(proxy-)?authorization$/i.test(name) ? "authorization" : "", value) ?? namedSecret(name, resolve(value).text, "credential in header")
+  )));
 }
 
 function embeddedHit(text: string): Hit | null {
   const { text: v, defaults } = resolve(text);
-  for (const [url] of v.matchAll(/\b(?:https?|wss?):\/\/[^\s"'`<>]+/gi)) {
-    const hit = urlHit(url);
-    if (hit) return hit;
-  }
-  return matchPattern(v) ?? defaultHit(defaults);
+  const urls = [...v.matchAll(/\b(?:https?|wss?):\/\/[^\s"'`<>]+/gi)].map(([url]) => urlHit(url));
+  return merge([...urls, matchPattern(v), defaultHit(defaults)]);
 }
 
 function argHit(arg: string, prev: string | undefined): Hit | null {
-  if (/\s/.test(arg) && /^(-[a-z]*c|\/[ck])$/i.test(prev ?? "")) return findCommandSecret(arg) ?? embeddedHit(arg);
+  if (/\s/.test(arg) && /^(-[a-z]*c|\/[ck])$/i.test(prev ?? ""))
+    return merge([wordsHit(prev!.startsWith("/") ? splitCommand(arg) : splitScript(arg).commands.flat()), embeddedHit(arg)]);
   const flag = /^--?([A-Za-z0-9_-]+)$/.exec(prev ?? "")?.[1];
   const header = /^(?:--?(?:[\w-]+-)?headers?=|-H=?)([^]+)$/.exec(arg)?.[1]
     ?? ((flag && /^(H|(.+-)?headers?)$/.test(flag)) || /^(proxy-)?authorization\s*[:=]/i.test(arg) ? arg : null);
   const inHeader = header && headerHit(header);
-  if (inHeader) return inHeader;
   const eq = /^(?:--?([A-Za-z0-9_-]+)|([A-Za-z_][A-Za-z0-9_]*))=([^]+)$/.exec(arg);
   const named = eq ? findSecret((eq[1] ?? eq[2])!, eq[3]!) : flag ? findSecret(flag, arg) : null;
-  return named ?? embeddedHit(eq ? eq[3]! : arg);
+  return merge([inHeader || null, named, embeddedHit(eq ? eq[3]! : arg)]);
 }
 
 export const findArgSecrets = (args: string[]): { index: number; hit: Hit }[] =>
@@ -226,28 +221,31 @@ export const findArgSecrets = (args: string[]): { index: number; hit: Hit }[] =>
     return hit ? [{ index, hit }] : [];
   });
 
-/** Splits a command line on spaces outside quotes. */
-export const splitCommand = (text: string) =>
-  (text.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) ?? []).map((word) => word.replace(/"([^"]*)"|'([^']*)'/g, "$1$2"));
+const wordsHit = (words: string[]) => merge(findArgSecrets(words).map(({ hit }) => hit));
 
 /** The secrets of a whole command line as one hit, since they share one place in the config. */
-export function findCommandSecret(text: string): Hit | null {
-  const hits = findArgSecrets(splitCommand(text)).map(({ hit }) => hit);
-  return hits.length ? { label: hits[0]!.label, parts: [...new Set(hits.flatMap((hit) => hit.parts))] } : null;
-}
+export const findCommandSecret = (text: string) => wordsHit(splitCommand(text));
 
 export const MASK = "••••";
 
 /** Default passwords that are also everyday words in server and package names. */
 const COMMON_WORD = /^(postgres|postgresql|mysql|mariadb|mongo|mongodb|redis|rabbitmq|admin|root|guest|user|pass|password|secret|test|example|mcp)$/i;
 
-/** Hides secrets that end up in text built from a config, such as a package name read from the wrong argument. */
-export function masker(secrets: Iterable<string>): (text: string) => string {
+/**
+ * Hides secrets that end up in text built from a config, such as a package name read from the wrong argument.
+ * A secret of 8 characters or more is hidden anywhere. A shorter one is hidden inside the given names, so a password
+ * like "env" does not blank out the report's own words.
+ */
+export function masker(secrets: Iterable<string>, names: Iterable<string>): (text: string) => string {
   const known = [...new Set(secrets)].filter((s) => s.length >= 3 && !COMMON_WORD.test(s)).sort((a, b) => b.length - a.length);
-  const exact = known.map((s) => {
-    const literal = s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    return new RegExp(s.length < 8 ? `(?<!\\w)${literal}(?!\\w)` : literal, "g");
-  });
-  const patterns = PATTERNS.map(([re]) => new RegExp(re.source, `${re.flags}g`));
-  return (text) => [...exact, ...patterns].reduce((out, re) => out.replace(re, MASK), text);
+  const replaceAll = (text: string, list: string[]) => list.reduce((out, secret) => out.split(secret).join(MASK), text);
+  const hidden = [...new Set([...names].flatMap((name) => [name, JSON.stringify(name).slice(1, -1)]))]
+    .map((name) => [name, replaceAll(name, known)] as const)
+    .filter(([name, safe]) => name !== safe)
+    .sort(([a], [b]) => b.length - a.length);
+  const long = known.filter((s) => s.length >= 8);
+  return (text) => {
+    const named = hidden.reduce((out, [name, safe]) => out.split(name).join(safe), text);
+    return ALL_PATTERNS.reduce((out, [re]) => out.replace(re, MASK), replaceAll(named, long));
+  };
 }

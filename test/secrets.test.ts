@@ -87,6 +87,39 @@ describe("secrets in arguments, URLs and defaults", () => {
     expect(renderJson(result) + renderReport(result, home, style(false))).not.toContain(secret);
   });
 
+  const named = (name: string, server: Server) => {
+    const home = homeDir();
+    put(join(home, ".cursor", "mcp.json"), { mcpServers: { [name]: server } }, 0o600);
+    const result = audit({ home, cwd: null, platform: "darwin", env: {} });
+    expect(result.findings.map((f) => f.rule)).toContain("plaintext-secret");
+    return renderJson(result) + renderReport(result, home, style(false));
+  };
+  const db = (password: string): Server => ({ command: "npx", args: ["db-mcp"], env: { DB: `postgres://app:${password}@db.example.com/app` } });
+
+  it.each([["s3cret", "prod_s3cret"], ["hunter", "myhunterdb"], ["abc", "x-abc1"], ["a.b$c", "prod_a.b$c"]])("hides %s inside the server name %s", (secret, name) => {
+    const out = named(name, db(secret));
+    expect(out).not.toContain(secret);
+    expect(out).toContain("••••");
+  });
+
+  it.each(["args", "env", "server", "file", "plain"])("leaves the report's own words alone when the password is %s", (secret) => {
+    const strip = (out: string) => out.replace(/\/\S*mcp\.json/g, "FILE");
+    expect(strip(named("main", db(secret)))).toBe(strip(named("main", db("q9-zz"))));
+  });
+
+  const two = ["firstvaluexyz", "secondvaluexyz"] as const;
+  it.each<[string, Server]>([
+    ["JSON headers", { command: "x", args: ["--headers", JSON.stringify({ "X-Api-Key": two[0], "X-Auth-Token": two[1] })] }],
+    ["URLs in one argument", { command: "x", args: [`https://a.example.com/?token=${two[0]} https://b.example.com/?token=${two[1]}`] }],
+    ["defaults in one value", { command: "x", env: { PAIR: `\${A_TOKEN:-${two[0]}},\${B_TOKEN:-${two[1]}}` } }],
+    ["passwords in one value", { command: "x", env: { DBS: `postgres://a:${two[0]}@h/a,postgres://a:${two[1]}@h/b` } }],
+    ["parts around a reference", { command: "x", env: { MY_TOKEN: `${two[0]}\${MID}${two[1]}` } }],
+    ["a header and a URL in one script", { command: "sh", args: ["-c", `x --header 'X-Api-Key: ${two[0]}' 'https://b.example.com/?token=${two[1]}'`] }],
+  ])("hides both secrets of %s", (_name, server) => {
+    const out = named(`${two[0]}-${two[1]}`, server);
+    for (const secret of two) expect(out).not.toContain(secret);
+  });
+
   it("keeps names readable when the password is a default such as postgres", () => {
     const { out } = check({ command: "npx", args: ["server-postgres"], env: { DB: "postgres://postgres:postgres@localhost/db" } });
     expect(out).toContain("server-postgres");
@@ -116,6 +149,16 @@ describe("http servers behind mcp-remote", () => {
 
   it.each(["https://mcp.example.com/sse", "http://localhost:3000/sse", "http://127.0.0.1:3000/sse", "http://[::1]:3000/sse", "http://web.localhost:7000/sse"])("allows %s", (url) =>
     expect(check(remote(url)).found).toEqual([]));
+  it.each([
+    ["a quoted cookie", `npx mcp-remote@0.1.30 --header "Cookie: a=1;b=2" http://mcp.example.com/sse`],
+    ["an escaped semicolon", `npx mcp-remote@0.1.30 --header Cookie:a=1\\;b=2 http://mcp.example.com/sse`],
+    ["a variable", `URL=http://mcp.example.com/sse; exec npx mcp-remote@0.1.30 "$URL"`],
+    ["a substitution", `npx mcp-remote@0.1.30 --header "X-Id: $(id -u)" 'http://mcp.example.com/sse'`],
+  ])("reports a script with %s", (_name, text) =>
+    expect(check({ command: "sh", args: ["-c", text] }).found).toEqual(["insecure-transport args[1]"]));
+  it("allows localhost in a script it cannot split", () =>
+    expect(check({ command: "sh", args: ["-c", 'npx mcp-remote@0.1.30 "$URL" # http://localhost:3000/sse'] }).found).toEqual([]));
+
   it("ignores an http:// argument of another program", () =>
     expect(check({ command: "scan", args: ["http://mcp.example.com/"] }).found).toEqual([]));
 });
@@ -138,6 +181,33 @@ describe("container options", () => {
       expect(risky.map((f) => f.note), command).toEqual([note]);
     }
   });
+  const script = (text: string) => check({ command: "sh", args: ["-c", text] }).found;
+  it.each([
+    ["a quoted semicolon", `docker run -e "A=x;y" --privileged ${image}`],
+    ["quoted operators", `docker run -e 'A=x|y&&z' --network host ${image}`],
+    ["an escaped semicolon", `docker run -e A=x\\;y --privileged ${image}`],
+    ["an escaped quote", `docker run -e "A=\\"x;y" --privileged ${image}`],
+    ["a continued line", `docker run \\\n  --privileged ${image}`],
+    ["a quoted option", `docker run --network "host" ${image}`],
+    ["a semicolon in a default", `docker run -e A=\${A:-x;y} --privileged ${image}`],
+    ["a condition", `if true; then docker run --privileged ${image}; fi`],
+    ["a nested shell", `exec bash -c "docker run -e 'A=x;y' --privileged ${image}"`],
+    ["a redirect", `docker run 2>&1 2> /dev/null >/tmp/log --privileged ${image}`],
+    ["a substitution", `docker run -v $(pwd):/w --privileged ${image}`],
+    ["options in a variable", `docker run $OPTS --privileged ${image}`],
+    ["an open quote", `docker run -e "A=x --privileged ${image}`],
+    ["eval", `eval "docker run --privileged ${image}"`],
+  ])("reports a container behind %s", (_name, text) => expect(script(text)).toEqual(["privileged-container args"]));
+  it.each([
+    ["another command's option", `docker run ${image}; other --privileged`],
+    ["a quoted value", `docker run -e "A=x; --privileged" ${image}`],
+    ["a comment", `docker run ${image} # not --privileged`],
+    ["a substitution without risky options", `docker run -v "$(pwd):/w" ${image}`],
+    ["a switched off option", `docker run -v $(pwd):/w --privileged=false --network bridge ${image}`],
+  ])("allows %s in a script", (_name, text) => expect(script(text)).toEqual([]));
+  it("reads escaped quotes in a command string", () =>
+    expect(check({ command: `sh -c "docker run -e \\"A=x;y\\" --privileged ${image}"` }).found).toEqual(["privileged-container command"]));
+
   it("reads a container started from a shell script", () =>
     expect(check({ command: "bash", args: ["-c", `podman pull ${image} && FOO=1 exec podman run -i --network host ${image}`] }).found).toEqual(["privileged-container args"]));
   it.each([
