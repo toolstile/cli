@@ -153,6 +153,68 @@ describe("secrets in arguments, URLs and defaults", () => {
     ["an escape it does not read", `printf '%s\\072%s' "$API_USER" ${LITERAL}`, [LITERAL]],
   ])("reads what printf prints: %s", (_name, print, parts) => expect(basic(print)).toEqual(parts));
 
+  const DUMMY = "x-oauth-basic";
+  const PAIR = `${LITERAL}:${DUMMY}`;
+  it.each<[string, string, string[]]>([
+    ["a key and a dummy password", `printf '%s:%s' ${LITERAL} ${DUMMY}`, [PAIR, LITERAL, DUMMY]],
+    ["an echoed key and a dummy password", `echo -n "${PAIR}"`, [PAIR, LITERAL, DUMMY]],
+    ["a key of letters only and a dummy password", `echo -n allletterskey:${DUMMY}`, [`allletterskey:${DUMMY}`, "allletterskey", DUMMY]],
+    ["a key and a default password", `printf '%s:%s' ${LITERAL} "\${API_PASSWORD:-${DUMMY}}"`, [PAIR, LITERAL, DUMMY]],
+    ["two values that could both be the secret", `echo -n '${LITERAL}:0therValue77'`, [`${LITERAL}:0therValue77`, LITERAL, "0therValue77"]],
+    ["a plain user name", `echo -n 'mcp-reader:${LITERAL}'`, [LITERAL]],
+    ["a short user name", `echo -n 'user1:${LITERAL}'`, [LITERAL]],
+    ["a short user name and a plain password", "echo -n 'app:hunter'", ["hunter"]],
+    ["a width, a precision and flags", `printf '%-010.20s:%+5s' 'mcp-reader' ${LITERAL}`, [LITERAL]],
+  ])("hides both sides of a Basic pair unless the password is clearly the secret: %s", (_name, print, parts) => {
+    expect(basic(print)).toEqual(parts);
+  });
+  it.each([[PAIR, [PAIR, LITERAL, DUMMY]], [`${LITERAL}:x\n`, [LITERAL]], [`mcp-reader:${LITERAL}`, [LITERAL]]])("reads a written out Basic pair: %j", (pair, parts) => {
+    const written = Buffer.from(pair).toString("base64");
+    expect(findSecret("Authorization", `Basic ${written}`)?.parts).toEqual([written, ...parts]);
+  });
+  it.each<[string, (pair: string) => string]>([
+    ["printf", (pair) => `$(printf '%s:%s' ${pair.split(":").join(" ")} | base64)`],
+    ["echo", (pair) => `$(echo -n "${pair}" | base64)`],
+    ["base64", (pair) => Buffer.from(pair).toString("base64")],
+  ])("hides a key used as the user name and tells two keys with one dummy password apart: %s", (_name, encode) => {
+    const home = homeDir();
+    const put2 = (first: string, second: string) => {
+      put(join(home, ".cursor", "mcp.json"), { mcpServers: { [`prod-${first}`]: { url: REMOTE, headers: { Authorization: `Basic ${encode(`${first}:${DUMMY}`)}` } } } }, 0o600);
+      put(join(home, ".gemini", "settings.json"), { mcpServers: { b: { url: `${REMOTE}/b`, headers: { Authorization: `Basic ${encode(`${second}:${DUMMY}`)}` } } } }, 0o600);
+      const result = audit({ home, cwd: null, platform: "darwin", env: {} });
+      expect(renderJson(result) + renderReport(result, home, style(false))).not.toContain(first);
+      return result.findings.map((f) => f.rule);
+    };
+    expect(put2(LITERAL, "othervalue77")).toEqual(["plaintext-secret", "plaintext-secret"]);
+    expect(put2(LITERAL, LITERAL)).toEqual(["plaintext-secret", "plaintext-secret", "copied-secret"]);
+  });
+
+  const auth = (value: string): Server => ({ url: REMOTE, headers: { Authorization: value } });
+  const env = (value: string): Server => ({ command: "x", env: { API_TOKEN: value } });
+  it.each<[string, (n: number) => Server]>([
+    ["zeros in a conversion", (n) => auth(`Basic $(printf '%${"0".repeat(n)}!' | base64)`)],
+    ["marks in a format", (n) => auth(`Basic $(printf '$(${"a ".repeat(n / 4)})${"\x010\x01".repeat(n / 6)}' | base64)`)],
+    ["printed newlines", (n) => auth(`Basic $(echo 'a${"\n".repeat(n)}a' | base64)`)],
+    ["scheme characters", (n) => env("a-".repeat(n / 2))],
+    ["token starts", (n) => env("eyJ-".repeat(n / 4))],
+    ["open angle brackets", (n) => env("<".repeat(n))],
+    ["nested defaults", (n) => env("${A:-a".repeat(n / 7) + "}".repeat(n / 7))],
+    ["a line break in a fragment", (n) => ({ url: `https://${"a".repeat(n)}#\nb` })],
+    ["slashes in a URL", (n) => ({ url: `https://a.example.com/${"/".repeat(n)}a` })],
+    ["a long host with many path parts", (n) => ({ url: `https://${"a.".repeat(n / 4)}/${"u/".repeat(n / 4)}` })],
+    ["slashes in an argument", (n) => ({ command: "npx", args: ["server-filesystem", `a${"/".repeat(n)}a`] })],
+    ["repeated script paths", (n) => ({ command: `${"/mcp-remote".repeat(n / 11)}\nx`, args: ["x"] })],
+    ["quotes hidden in substitutions", (n) => sh("'$('\"')'".repeat(n / 9))],
+  ])("reads %s in time that grows with the length", (_name, make) => {
+    const best = (n: number) => Math.min(...[1, 2, 3].map(() => {
+      const started = performance.now();
+      check(make(n));
+      return performance.now() - started;
+    }));
+    // Eight times the text takes about 8 times as long, or about 64 times when each start is read to the end again.
+    expect(best(32_000) / best(4_000)).toBeLessThan(25);
+  });
+
   it("reads a long printf format with many arguments quickly", () => {
     const started = Date.now();
     expect(basic(`printf '%s${"a".repeat(50_000)}' ${"x ".repeat(50_000)}${LITERAL}`)).toContain(LITERAL);
