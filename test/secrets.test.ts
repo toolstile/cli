@@ -153,6 +153,181 @@ describe("secrets in arguments, URLs and defaults", () => {
     ["an escape it does not read", `printf '%s\\072%s' "$API_USER" ${LITERAL}`, [LITERAL]],
   ])("reads what printf prints: %s", (_name, print, parts) => expect(basic(print)).toEqual(parts));
 
+  const DUMMY = "x-oauth-basic";
+  const PAIR = `${LITERAL}:${DUMMY}`;
+  it.each<[string, string, string[]]>([
+    ["a key and a dummy password", `printf '%s:%s' ${LITERAL} ${DUMMY}`, [PAIR, LITERAL, DUMMY]],
+    ["an echoed key and a dummy password", `echo -n "${PAIR}"`, [PAIR, LITERAL, DUMMY]],
+    ["a key of letters only and a dummy password", `echo -n allletterskey:${DUMMY}`, [`allletterskey:${DUMMY}`, "allletterskey", DUMMY]],
+    ["a key and a default password", `printf '%s:%s' ${LITERAL} "\${API_PASSWORD:-${DUMMY}}"`, [PAIR, LITERAL, DUMMY]],
+    ["a key of letters only and a dummy number", "echo -n allletterskey:123", ["allletterskey:123", "allletterskey", "123"]],
+    ["a key of letters only and a long dummy number", "echo -n allletterskey:1234567890", ["allletterskey:1234567890", "allletterskey", "1234567890"]],
+    ["two values that could both be the secret", `echo -n '${LITERAL}:0therValue77'`, [`${LITERAL}:0therValue77`, LITERAL, "0therValue77"]],
+    ["a plain user name", `echo -n 'mcp-reader:${LITERAL}'`, [LITERAL]],
+    ["a short user name", `echo -n 'user1:${LITERAL}'`, [LITERAL]],
+    ["a short user name and a plain password", "echo -n 'app:hunter'", ["hunter"]],
+    ["a width, a precision and flags", `printf '%-010.20s:%+5s' 'mcp-reader' ${LITERAL}`, [LITERAL]],
+  ])("hides both sides of a Basic pair unless the password is clearly the secret: %s", (_name, print, parts) => {
+    expect(basic(print)).toEqual(parts);
+  });
+  it.each([[PAIR, [PAIR, LITERAL, DUMMY]], [`${LITERAL}:x\n`, [LITERAL]], [`mcp-reader:${LITERAL}`, [LITERAL]]])("reads a written out Basic pair: %j", (pair, parts) => {
+    const written = Buffer.from(pair).toString("base64");
+    expect(findSecret("Authorization", `Basic ${written}`)?.parts).toEqual([written, ...parts]);
+  });
+  const named = (name: string, server: Server) => {
+    const home = homeDir();
+    put(join(home, ".cursor", "mcp.json"), { mcpServers: { [name]: server } }, 0o600);
+    const result = audit({ home, cwd: null, platform: "darwin", env: {} });
+    expect(result.findings.map((f) => f.rule)).toContain("plaintext-secret");
+    return renderJson(result) + renderReport(result, home, style(false));
+  };
+  const forms: [string, (user: string, password: string) => string][] = [
+    ["printf", (user, password) => `$(printf '%s:%s' "${user}" "${password}" | base64)`],
+    ["echo", (user, password) => `$(echo -n "${user}:${password}" | base64)`],
+    ["base64", (user, password) => Buffer.from(`${user}:${password}`).toString("base64")],
+  ];
+  const VARIABLE = "$API_VALUE";
+  const FILLERS = ["xxxxxxxx", "****", "********", "<password>", "your-password", "YOUR_PASSWORD", "changeme"];
+  type Pair = [user: string, password: string];
+  const partsIn = (form: (...pair: Pair) => string, ...pair: Pair) => findSecret("Authorization", `Basic ${form(...pair)}`)?.parts;
+  describe.each(forms)("a Basic pair written with %s", (name, form) => {
+    const others = [...FILLERS, "", "x", "abc", "hunter", "123", "1234567890", DUMMY, ...(name === "base64" ? [] : [VARIABLE])];
+    const rows = others.flatMap((other) => [LITERAL, "allletterskey", "live_letterskey"].flatMap((key) => [
+      { order: "user name", key, other, pair: [key, other] as Pair, twin: [`other${key}`, other] as Pair },
+      { order: "password", key, other, pair: [other, key] as Pair, twin: [other, `other${key}`] as Pair },
+    ]));
+    it.each(rows)("hides the key $key as the $order beside $other", ({ order, key, other, pair, twin }) => {
+      const parts = partsIn(form, ...pair);
+      // The variable holds the password here, so the user name is taken for a name.
+      if (order === "user name" && other === VARIABLE) return expect(parts).toBeUndefined();
+      expect(parts).toContain(key);
+      expect(partsIn(form, ...twin)![0]).not.toBe(parts![0]);
+      const out = named(`prod-${key}`, { url: REMOTE, headers: { Authorization: `Basic ${form(...pair)}` } });
+      expect(out).not.toContain(key);
+    });
+    const empty = [...FILLERS, "", "x", ...(name === "base64" ? [] : [VARIABLE])];
+    it.each(FILLERS.flatMap((filler) => empty.flatMap((other): Pair[] => [[filler, other], [other, filler]])))("stays quiet about %s and %s", (user, password) =>
+      expect(partsIn(form, user, password)).toBeUndefined());
+    it("hides a password that holds a filler", () => {
+      if (name === "base64") for (const user of ["", "me", "reader"]) expect(partsIn(form, user, "aB3...x9K7q"), user).toContain("aB3...x9K7q");
+      expect(partsIn(form, LITERAL, "aB3...x9K7q")?.slice(-3)).toEqual([`${LITERAL}:aB3...x9K7q`, LITERAL, "aB3...x9K7q"]);
+    });
+    it("hides a password with an @ beside a filler, and a placeholder word after a short user name", () => {
+      expect(partsIn(form, "your-user", "aB3x@9K7q2")).toContain("aB3x@9K7q2");
+      expect(partsIn(form, "sa", "secret")).toContain("secret");
+    });
+    it("stays quiet about a template in one pair of brackets", () => expect(partsIn(form, "<user", "password>")).toBeUndefined());
+  });
+  it.each(forms.slice(0, 2))("stays quiet about a name beside a filler password: %s", (_name, form) => {
+    for (const user of ["me@example.com", "reader", "username", "x-access-token", "1234567890"]) expect(partsIn(form, user, "<password>"), user).toBeUndefined();
+    for (const dummy of [DUMMY, "api_token", "123"]) expect(partsIn(form, "<token>", dummy), dummy).toBeUndefined();
+  });
+  it("hides a key beside a filler when the separator cannot be read", () => {
+    expect(basic(`printf '%s\\072%s' allletterskey xxxxxxxxxxxxxxxx`)).toContain("allletterskey");
+    expect(basic("printf '%s\\072%s' me@example.com xxxxxxxxxxxxxxxx")).toBeUndefined();
+  });
+
+  it.each([1, 8, 41, 42, 500])("finds a connection string password after a scheme of %i characters", (length) => {
+    for (const before of ["", "DSN=", "1-", "_a-"]) expect(findSecret("DB", `${before}${"a".repeat(length)}://app:hunter@db.example.com/app`)?.parts, before).toEqual(["hunter"]);
+  });
+
+  const nest = (levels: number, name: (level: number) => string, own = "") =>
+    Array.from({ length: levels }, (_, i) => `\${${name(i)}:-${own}`).join("") + "allletterskey" + "}".repeat(levels);
+  describe.each([1, 20, 21, 500, 5000])("a key inside %i defaults", (levels) => {
+    it.each<[string, string, (level: number) => string]>([
+      ["a variable with a secret's name", "API_TOKEN", () => "A"],
+      ["defaults with a secret's name", "OTHER", () => "A_TOKEN"],
+      ["defaults with different names", "OTHER", (level) => ["A_TOKEN", "env:B", "C_SECRET"][level % 3]!],
+    ])("is hidden in the server's name: %s", (_name, key, name) => {
+      const value = nest(levels, name);
+      expect(findSecret(key, value)?.parts).toEqual(["allletterskey"]);
+      const out = named("prod-allletterskey", { command: "x", env: { [key]: value } });
+      expect(out).not.toContain("allletterskey");
+      expect(out).toContain("prod-••••");
+    });
+  });
+  it("hides the text of each level of defaults with a secret's name", () => {
+    const value = nest(30, () => "A_TOKEN", "ab");
+    for (const level of [1, 9, 10, 29, 30]) {
+      const inside = "ab".repeat(level) + "allletterskey";
+      expect(named(`prod-${inside}`, { command: "x", env: { OTHER: value } }), String(level)).toContain("prod-••••");
+    }
+  });
+  it("hides every name when defaults hold too much text to read each of them", () => {
+    const value = nest(5000, () => "A_TOKEN", "ab");
+    for (const level of [0, 1, 2500, 5000]) {
+      const inside = "ab".repeat(level) + "allletterskey";
+      const out = named(`prod-${inside}`, { command: "x", env: { OTHER: value } });
+      expect(out).not.toContain("allletterskey");
+      expect(out).not.toContain("prod-");
+      expect(out).toContain("Plaintext secrets");
+    }
+  });
+  it.each<[string, string[]]>([
+    ["${${X:-A_TOKEN}:-allletterskey}", ["allletterskey"]],
+    ["${input:${A_TOKEN:-allletterskey}}", ["allletterskey"]],
+    ["{${A_TOKEN:-allletterskey}}", ["allletterskey"]],
+    ["${B:-${A_TOKEN:-allletterskey}", ["allletterskey"]],
+    ["${A_TOKEN:-allletters${B}key42}", ["allletters", "key42"]],
+  ])("reads the default in %s", (value, parts) => expect(findSecret("OTHER", value)?.parts).toEqual(parts));
+
+  it("hides a whole signed token, also when its first part holds the start of another", () => {
+    const part = (text: string) => Buffer.from(text).toString("base64url");
+    const token = `${part('{"alg":"HS256"}')}-${part('{"typ":"JWT"}')}.${part('{"sub":"1234567890"}')}.${"a1B2".repeat(8)}`;
+    for (const value of [token, `key=${token}`, `prod-${token}`]) expect(findSecret("X", value)?.parts).toEqual([token]);
+  });
+
+  it.each<[string, (pair: string) => string]>([
+    ["printf", (pair) => `$(printf '%s:%s' ${pair.split(":").join(" ")} | base64)`],
+    ["echo", (pair) => `$(echo -n "${pair}" | base64)`],
+    ["base64", (pair) => Buffer.from(pair).toString("base64")],
+  ])("hides a key used as the user name and tells two keys with one dummy password apart: %s", (_name, encode) => {
+    const home = homeDir();
+    const rules = (first: string, second: string, dummy = DUMMY) => {
+      put(join(home, ".cursor", "mcp.json"), { mcpServers: { [`prod-${first}`]: { url: REMOTE, headers: { Authorization: `Basic ${encode(`${first}:${dummy}`)}` } } } }, 0o600);
+      put(join(home, ".gemini", "settings.json"), { mcpServers: { b: { url: `${REMOTE}/b`, headers: { Authorization: `Basic ${encode(`${second}:${dummy}`)}` } } } }, 0o600);
+      const result = audit({ home, cwd: null, platform: "darwin", env: {} });
+      expect(renderJson(result) + renderReport(result, home, style(false))).not.toContain(first);
+      return result.findings.map((f) => f.rule);
+    };
+    expect(rules("allletterskey", "otherletterskey", "123")).toEqual(["plaintext-secret", "plaintext-secret"]);
+    expect(rules(LITERAL, "othervalue77")).toEqual(["plaintext-secret", "plaintext-secret"]);
+    expect(rules(LITERAL, LITERAL)).toEqual(["plaintext-secret", "plaintext-secret", "copied-secret"]);
+  });
+
+  const auth = (value: string): Server => ({ url: REMOTE, headers: { Authorization: value } });
+  const env = (value: string): Server => ({ command: "x", env: { API_TOKEN: value } });
+  it.each<[string, (n: number) => Server]>([
+    ["zeros in a conversion", (n) => auth(`Basic $(printf '%${"0".repeat(n)}!' | base64)`)],
+    ["marks in a format", (n) => auth(`Basic $(printf '$(${"a ".repeat(n / 4)})${"\x010\x01".repeat(n / 6)}' | base64)`)],
+    ["printed newlines", (n) => auth(`Basic $(echo 'a${"\n".repeat(n)}a' | base64)`)],
+    ["scheme characters", (n) => env("a-".repeat(n / 2))],
+    ["schemes with a password", (n) => env("a-".repeat(n / 2) + "://app:hunter@db")],
+    ["schemes without an @", (n) => env(`${"a-".repeat(n / 4)}://app:${"a-".repeat(n / 4)}`)],
+    ["token starts", (n) => env("eyJ-".repeat(n / 4))],
+    ["token starts after a first part", (n) => env(`eyJaaaaaaaaaa.${"eyJ-".repeat(n / 4)}`)],
+    ["token starts before two parts", (n) => env(`${"-eyJa".repeat(n / 5)}.eyJaaaaaaaaaa.a`)],
+    ["open angle brackets", (n) => env("<".repeat(n))],
+    ["nested defaults", (n) => env("${A:-a".repeat(n / 7) + "}".repeat(n / 7))],
+    ["nested defaults with a secret's name", (n) => env("${A_TOKEN:-".repeat(n / 20) + "a1".repeat(n / 4) + "}".repeat(n / 20))],
+    ["nested defaults with a secret's name and their own text", (n) => env("${A_TOKEN:-ab".repeat(n / 13) + "}".repeat(n / 13))],
+    ["nested names", (n) => env("${".repeat(n / 8) + "A" + ":-A}".repeat(n / 8))],
+    ["a line break in a fragment", (n) => ({ url: `https://${"a".repeat(n)}#\nb` })],
+    ["slashes in a URL", (n) => ({ url: `https://a.example.com/${"/".repeat(n)}a` })],
+    ["a long host with many path parts", (n) => ({ url: `https://${"a.".repeat(n / 4)}/${"u/".repeat(n / 4)}` })],
+    ["slashes in an argument", (n) => ({ command: "npx", args: ["server-filesystem", `a${"/".repeat(n)}a`] })],
+    ["repeated script paths", (n) => ({ command: `${"/mcp-remote".repeat(n / 11)}\nx`, args: ["x"] })],
+    ["quotes hidden in substitutions", (n) => sh("'$('\"')'".repeat(n / 9))],
+  ])("reads %s in time that grows with the length", (_name, make) => {
+    const best = (n: number) => Math.min(...[1, 2, 3].map(() => {
+      const started = performance.now();
+      check(make(n));
+      return performance.now() - started;
+    }));
+    // Eight times the text takes about 8 times as long, or about 64 times when each start is read to the end again.
+    expect(best(32_000) / best(4_000)).toBeLessThan(25);
+  });
+
   it("reads a long printf format with many arguments quickly", () => {
     const started = Date.now();
     expect(basic(`printf '%s${"a".repeat(50_000)}' ${"x ".repeat(50_000)}${LITERAL}`)).toContain(LITERAL);
@@ -182,13 +357,6 @@ describe("secrets in arguments, URLs and defaults", () => {
     expect(renderJson(result) + renderReport(result, home, style(false))).not.toContain(secret);
   });
 
-  const named = (name: string, server: Server) => {
-    const home = homeDir();
-    put(join(home, ".cursor", "mcp.json"), { mcpServers: { [name]: server } }, 0o600);
-    const result = audit({ home, cwd: null, platform: "darwin", env: {} });
-    expect(result.findings.map((f) => f.rule)).toContain("plaintext-secret");
-    return renderJson(result) + renderReport(result, home, style(false));
-  };
   const db = (password: string): Server => ({ command: "npx", args: ["db-mcp"], env: { DB: `postgres://app:${password}@db.example.com/app` } });
 
   it.each([["s3cret", "prod_s3cret"], ["hunter", "myhunterdb"], ["abc", "x-abc1"], ["a.b$c", "prod_a.b$c"]])("hides %s inside the server name %s", (secret, name) => {

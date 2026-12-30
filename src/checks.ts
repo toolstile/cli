@@ -6,6 +6,8 @@ import { splitCommand, splitScript, unquoted } from "./shell.js";
 import { argKeys, CLIENT_NAMES, pointerJoin, type Discovery } from "./sources.js";
 import type { ClientId, Finding, Location, ServerEntry } from "./types.js";
 
+const withoutEndSlashes = (path: string) => path.replace(/(?<!\/)\/+$/, "");
+
 export function groupBy<T, K>(items: Iterable<T>, keyOf: (item: T) => K | null | undefined): Map<K, T[]> {
   const out = new Map<K, T[]>();
   for (const item of items) {
@@ -76,18 +78,19 @@ export function words(s: ServerEntry): { list: string[]; arg: number[] } {
   const oneString = s.args.length === 0 && /\s/.test(s.command.trim());
   let list = oneString ? splitCommand(s.command) : [s.command, ...s.args];
   let arg = oneString ? list.map(() => -1) : list.map((_, i) => i - 1);
+  let start = 0;
   for (;;) {
-    const start = afterWrapper(list, 0);
-    if (start === 0 || start >= list.length) break;
-    list = list.slice(start);
-    arg = arg.slice(start);
-    if (list.length === 1 && /\s/.test(list[0]!.trim())) {
-      const from = arg[0]!;
-      list = splitCommand(list[0]!);
+    const next = afterWrapper(list, start);
+    if (next === start || next >= list.length) break;
+    start = next;
+    if (start === list.length - 1 && /\s/.test(list[start]!.trim())) {
+      const from = arg[start]!;
+      list = splitCommand(list[start]!);
       arg = list.map(() => from);
+      start = 0;
     }
   }
-  return { list, arg };
+  return { list: list.slice(start), arg: arg.slice(start) };
 }
 
 interface Command { list: string[]; arg: number[]; }
@@ -193,7 +196,7 @@ export const isPinned = (p: Package) =>
 
 function identityOf(s: ServerEntry): string | null {
   if (s.url) {
-    try { const u = new URL(s.url); return `url:${u.host}${u.pathname.replace(/\/+$/, "")}`; }
+    try { const u = new URL(s.url); return `url:${u.host}${withoutEndSlashes(u.pathname)}`; }
     catch { return `url:${s.url}`; }
   }
   const pkg = packageOf(s);
@@ -216,7 +219,7 @@ export function insecureRemote(s: ServerEntry): { host: string; keys: string[] }
   const { own: command, scripted, unsplit } = commandsOf(s);
   const keysOf = (index: number) => (index >= 0 ? argKeys(s, index) : ["command"]);
   for (const { list, arg } of [command, ...scripted]) {
-    const bridge = list.findIndex((w) => /(^|[\\/])mcp-remote(@[^\\/]*|\.cmd|[\\/].*)?$/.test(w));
+    const bridge = list.findIndex((w) => /(^|[\\/])mcp-remote(@[^\\/]*$|\.cmd$|[\\/]|$)/.test(w));
     if (bridge === -1) continue;
     const target = list.findIndex((w, i) => i > bridge && /^https?:\/\//i.test(resolved(w)));
     const url = target === -1 ? null : insecureHttpUrl(resolved(list[target]!));
@@ -273,7 +276,8 @@ export function containerRisks(s: ServerEntry): string[] {
     return /docker\.sock\b/.test(value ?? "") ? ["the Docker socket"] : /podman\.sock\b/.test(value ?? "") ? ["the Podman socket"] : [];
   });
   for (const { text } of unsplit) {
-    if (!/\b(docker|podman)\b[^]*\brun\b/i.test(text)) continue;
+    const tool = /\b(docker|podman)\b/i.exec(text);
+    if (!tool || !/\brun\b/i.test(text.slice(tool.index))) continue;
     if (/--privileged(?!=(?:false|0|f)\b)(?![\w-])/i.test(text)) risks.push("--privileged");
     const network = /(--net(?:work)?)[=\s]+(?:name=)?host(?![\w.-])/.exec(text);
     if (network) risks.push(`${network[1]}=host`);
@@ -286,9 +290,9 @@ export function containerRisks(s: ServerEntry): string[] {
 export function broadRoots(s: ServerEntry, home: string): string[] {
   const pkg = packageOf(s);
   if (!pkg || !/server-filesystem|mcp-server-filesystem|filesystem-mcp/i.test(pkg.name)) return [];
-  const homes = new Set([home, home.replace(/\/+$/, ""), "~", "~/", "$HOME", "${HOME}", "%USERPROFILE%"]);
+  const homes = new Set([home, withoutEndSlashes(home), "~", "~/", "$HOME", "${HOME}", "%USERPROFILE%"]);
   return words(s).list.slice(pkg.wordIndex + 1)
-    .filter((a) => a === "/" || /^[A-Za-z]:\\?$/.test(a) || homes.has(a) || homes.has(a.replace(/\/+$/, "")));
+    .filter((a) => a === "/" || /^[A-Za-z]:\\?$/.test(a) || homes.has(a) || homes.has(withoutEndSlashes(a)));
 }
 
 export const SEVERITY_ORDER = { high: 0, medium: 1, low: 2, info: 3 } as const;

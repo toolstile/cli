@@ -55,6 +55,7 @@ function split(text: string, script: boolean): { commands: string[][]; certain: 
   };
   const endCommand = () => { endWord(); target = false; if (commands.at(-1)!.length) commands.push([]); };
   const add = (part: string) => { word = (word ?? "") + part; };
+  let unclosed = ""; // a quote that was never closed, so later ones of its kind are left out without searching again
   let open = false; // a substitution was never closed, so later ones are not searched for either
   const substitution = (at: number) => {
     if (open || !opens(text, at)) return 0;
@@ -69,6 +70,7 @@ function split(text: string, script: boolean): { commands: string[][]; certain: 
     const next = text[i + 1] ?? "";
     const inner = substitution(i);
     if (inner) { add(text.slice(i, inner)); i = inner - 1; continue; }
+    if (c === unclosed) continue;
     if (c === "'" || c === '"') {
       let end = i + 1;
       let part = "";
@@ -81,7 +83,7 @@ function split(text: string, script: boolean): { commands: string[][]; certain: 
           end += 2;
         } else part += text[end++];
       }
-      if (end >= text.length) { certain = false; continue; }
+      if (end >= text.length) { certain = false; unclosed = c; continue; }
       if (text[i - 1] === "$") certain = false;
       add(part);
       i = end;

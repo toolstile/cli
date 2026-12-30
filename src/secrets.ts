@@ -26,8 +26,10 @@ const PATTERNS: [RegExp, string][] = [
   [/\bATATT3[A-Za-z0-9_=-]{40,}/, "Atlassian API token"],
   [/\bshp(?:at|ca|pa|ss)_[a-fA-F0-9]{32}\b/, "Shopify token"],
   [/-----BEGIN [A-Z ]*PRIVATE KEY-----/, "private key"],
-  [/\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/, "JWT"],
-  [/\b[a-z][a-z0-9+.-]*:\/\/[^\s:/@]+:([^\s@/]{3,})@/i, "password in connection string"],
+  // Looks ahead for the other two parts once, before it looks for where the first one starts.
+  [/(?<![\w-])(?=[\w-]+\.eyJ[\w-]{10,}\.[\w-]{10,})(?:[\w-]*?-)??(eyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10,})/, "JWT"],
+  // The same, for what follows the scheme.
+  [/(?<![a-z0-9+.-])(?=[a-z0-9+.-]+:\/\/[^\s:/@]+:[^\s@/]{3,}@)[a-z0-9+.-]*?\b[a-z][a-z0-9+.-]*:\/\/[^\s:/@]+:([^\s@/]{3,})@/i, "password in connection string"],
 ];
 
 const ALL_PATTERNS = PATTERNS.map(([re, label]) => [new RegExp(re.source, `${re.flags}g`), label] as const);
@@ -38,7 +40,8 @@ const NOT_SECRET_KEY =
   /(url|uri|endpoint|host|port|path|file|dir|type|mode|enabled|header|name|user(name)?|id|region|scope|scopes|method|env_var|_var|public[_-]?key)$/i;
 const PLACEHOLDER =
   /^(<.*>|\{.*\}|\[.*\]|x{4,}|\*{3,}|\.{3,}|your[-_ ].*|change[-_ ]?me|todo|placeholder|example|redacted|none|null|undefined|true|false|test|secret|token)$/i;
-const FILLER = /x{8,}|\*{4,}|\.{3}|<[^>]*>|\byour[-_]/i;
+const FILLER = /x{8,}|\*{4,}|\.{3}|<[^<>]*>|\byour[-_]/i;
+const isFiller = (text: string) => PLACEHOLDER.test(text) || FILLER.test(text);
 
 export interface Hit { label: string; parts: string[]; }
 
@@ -64,7 +67,8 @@ const ESCAPES: Record<string, string> = { n: "\n", t: "\t", r: "\r", "\\": "\\",
  * cannot be told, the words of the format and the arguments, kept apart so that each is checked on its own.
  */
 function formatted(words: string[]): string {
-  const [first = "", ...args] = words[0] === "--" ? words.slice(1) : words;
+  // \x01 marks a held substitution below, so the text may not hold any of its own.
+  const [first = "", ...args] = (words[0] === "--" ? words.slice(1) : words).map((word) => word.replaceAll("\x01", ""));
   // A % inside a substitution belongs to the command in it, not to this format.
   const held: string[] = [];
   const format = replaceSubstitutions(first, (_script, whole) => `\x01${held.push(whole) - 1}\x01`);
@@ -77,7 +81,7 @@ function formatted(words: string[]): string {
   let clear = true;
   for (let pass = 1; pass === 1 || next < args.length; pass++) {
     const before = next;
-    out += format.replace(/%(%|[-+ #0]*\d*(?:\.\d*)?[a-zA-Z])?|\\([^])?/g, (_all, conversion?: string, escape?: string) => {
+    out += format.replace(/%(%|[-+ #0]*(?:[1-9]\d*)?(?:\.\d*)?[a-zA-Z])?|\\([^])?/g, (_all, conversion?: string, escape?: string) => {
       if (conversion === "%") return "%";
       if (conversion && /[sbqcdiouxXeEfFgG]$/.test(conversion)) return args[next++] ?? "";
       const char = ESCAPES[escape ?? ""];
@@ -101,32 +105,81 @@ function printed(script: string): string {
   // Marked before words are joined, so the text after a variable is not read as part of its name.
   const [program, ...args] = first.map((word) => word.replace(/\$\w+/g, REF));
   const text = program === "printf" ? formatted(args) : args.filter((word) => !/^-[neE]+$/.test(word)).join(" ");
-  return text.replace(/\n+$/, "");
+  return text.replace(/(?<!\n)\n+$/, "");
+}
+
+/** Among the parts of a hit, says that not every secret could be told, so the report may not repeat any text of a config. */
+const UNTOLD = "\x02";
+const DEFAULT = /^(?:env:)?([A-Za-z_]\w*):[-=]([^]*)$/;
+
+/**
+ * The text with each ${NAME:-default} replaced by its default and any other ${...} by REF, in one pass. `defaults` holds
+ * the ones with a secret's name. Defaults inside defaults repeat the same text, so there is a limit to what is copied.
+ * `complete` is false past it.
+ */
+function withDefaults(source: string): { text: string; defaults: [name: string, value: string][]; complete: boolean } {
+  const defaults: [string, string][] = [];
+  const last: Record<string, string> = {}; // the last default collected for each strength of name
+  const out: string[] = [];
+  const open: number[] = []; // where in `out` each ${ that may still close is
+  let room = 10_000 + 20 * source.length;
+  let complete = true;
+  /** Joins the pieces after `at` into one. */
+  const inner = (at: number): string => {
+    if (out.length > at + 2) {
+      room -= out.length - at;
+      out.push(out.splice(at + 1).join(""));
+      room -= out[at + 1]!.length;
+    }
+    return out[at + 1] ?? "";
+  };
+  const collect = (name: string, value: string) => {
+    const strength = nameStrength(name);
+    if (!strength || last[strength] === value) return;
+    room -= value.length;
+    last[strength] = value;
+    defaults.push([name, value]);
+  };
+  for (const piece of source.split(/(\$\{(?:(?:env:)?[A-Za-z_]\w*:[-=])?|[{}])/)) {
+    const at = piece === "}" ? open.pop() : undefined;
+    if (at === undefined) {
+      if (piece.startsWith("${")) open.push(out.length);
+      else if (piece === "{") open.length = 0; // a brace of its own keeps everything around it from being a reference
+      if (piece) out.push(piece);
+      continue;
+    }
+    const name = DEFAULT.exec(out[at]!.slice(2))?.[1];
+    if (room < 0 && (!name || nameStrength(name))) complete = false;
+    else if (name && nameStrength(name)) collect(name, inner(at));
+    if (name) {
+      if (out.length === at + 2) out[at] = out.pop()!;
+      else out[at] = "";
+      continue;
+    }
+    // The name itself can come from a default inside it.
+    const m = complete ? DEFAULT.exec(inner(at)) : null;
+    room -= m?.[0].length ?? 0;
+    out.length = at;
+    out.push(m ? m[2]! : REF);
+    if (m) collect(m[1]!, m[2]!);
+  }
+  return { text: out.join(""), defaults, complete };
 }
 
 /**
  * The value with each variable reference replaced by its default, or by REF when it has none, and each command
  * substitution by what it prints. `scripts` holds the commands of those substitutions.
  */
-function resolve(value: string): { text: string; defaults: [name: string, value: string][]; scripts: string[] } {
-  const defaults: [string, string][] = [];
+function resolve(value: string): ReturnType<typeof withDefaults> & { scripts: string[] } {
   const scripts: string[] = [];
   const plain = replaceSubstitutions(value.trim(), (script, whole) => {
     if (!COMMAND.test(script)) return whole;
     scripts.push(script);
     return replaceSubstitutions(printed(script), printed);
   });
-  let text = replaceSubstitutions(plain, (script, whole) => (COMMAND.test(script) ? REF : whole)).replace(/(?<!\$)\{(?:env|file):[^{}]+\}/g, REF);
-  for (let before = ""; before !== text; ) {
-    before = text;
-    text = text.replace(/\$\{([^{}]*)\}/g, (_all, inner: string) => {
-      const m = /^(?:env:)?([A-Za-z_]\w*):[-=]([^]*)$/.exec(inner);
-      if (!m) return REF;
-      defaults.push([m[1]!, m[2]!]);
-      return m[2]!;
-    });
-  }
-  return { text: text.replace(BARE_REF, `$1${REF}`), defaults, scripts };
+  const source = replaceSubstitutions(plain, (script, whole) => (COMMAND.test(script) ? REF : whole)).replace(/(?<!\$)\{(?:env|file):[^{}]+\}/g, REF);
+  const { text, ...found } = withDefaults(source);
+  return { text: text.replace(BARE_REF, `$1${REF}`), ...found, scripts };
 }
 
 export const resolved = (value: string) => resolve(value).text;
@@ -183,19 +236,20 @@ const decode = (text: string) => { try { return decodeURIComponent(text); } catc
 
 function pathSecrets(host: string, path: string): string[] {
   const segments = path.split("/").filter(Boolean);
+  const [documents, make] = [DOCUMENT_HOST.test(host), /(^|\.)make\.com$/i.test(host)];
   return segments.filter((raw, i) => {
     const text = decode(raw);
     if (text.includes(REF) || BARE_REF.test(text) || FILLER.test(text)) return false;
     const before = segments[i - 1] ?? "";
-    const keyed = before === "s" || (before === "u" && /(^|\.)make\.com$/i.test(host)) || /^webhooks?$/i.test(before) || nameStrength(before) === "secret";
+    const keyed = before === "s" || (before === "u" && make) || /^webhooks?$/i.test(before) || nameStrength(before) === "secret";
     if (keyed && text.length >= 16 && /\d/.test(text) && /[a-z]/i.test(text) && (UUID.test(text) || !/^[a-z0-9]+([-_.][a-z0-9]+)+$/.test(text))) return true;
-    return !DOCUMENT_HOST.test(host) && looksGenerated(text);
+    return !documents && looksGenerated(text);
   });
 }
 
 /** Secrets in a URL whose references are already resolved. */
 function urlHit(url: string): Hit | null {
-  const m = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]*)([^?#]*)(?:\?([^#]*))?(?:#(.*))?$/i.exec(url);
+  const m = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]*)([^?#]*)(?:\?([^#]*))?(?:#([^]*))?$/i.exec(url);
   if (!m) return matchPattern(url);
   const [, authority, path, query, hash] = m;
   const found: Hit[] = [];
@@ -216,11 +270,52 @@ function urlHit(url: string): Hit | null {
   return merge(found);
 }
 
+/** An email address, or plain words such as "reader" or "x-oauth-basic". A key hardly ever looks like this. */
+const PLAIN = /^(?:[^\s@:]+@[\w-]+(?:\.[\w-]+)+|(?:(?:^|[-._ ])(?:[A-Z]?[a-z]{1,15}|[A-Z]{1,15}))*)$/;
+
+/** What cannot be a key beside a filler: an address, a number, and the names and dummies that services document. */
+const NOT_KEY = /^(?:[^\s@:]+@[\w-]+(?:\.[\w-]+)+|\d+|username|administrator|anything|x-oauth-(?:basic|token)|x-access-token|x-token-auth|(?:x-)?api[-_]?(?:token|key))$/i;
+const mayBeKey = (text: string) => text.length >= 8 && !isFiller(text) && !NOT_KEY.test(text) && !COMMON_WORD.test(text);
+
+/** The two sides of "user:password", or the pieces of a text whose sides cannot be told apart. */
+function sidesOf(pair: string): string[] {
+  const at = pair.indexOf(":");
+  return at === -1 ? pair.split(REF) : [pair.slice(0, at), pair.slice(at + 1)].map((side) => literals(side)[0]!);
+}
+
+/** Whether a Basic pair is only a template, such as "<user>:<password>" or "<user:password>". */
+function isTemplate(pair: string): boolean {
+  const sides = sidesOf(pair);
+  return /^(?:<[^<>]*>|\{[^{}]*\}|\[[^[\]]*\])$/.test(pair) || (sides.some((side) => PLACEHOLDER.test(side)) && sides.every((side) => side.length < 2 || PLACEHOLDER.test(side)));
+}
+
+/**
+ * What to hide of the "user:password" in a Basic header. Only the password when it is clearly the secret. An API key can
+ * be the user name, with any password, so otherwise both, after the whole pair, which is what servers are compared by.
+ */
+function pairParts(pair: string): string[] {
+  const at = pair.indexOf(":");
+  const [user, password] = [pair.slice(0, Math.max(at, 0)), pair.slice(at + 1)];
+  const [name, secret] = [literals(user)[0]!, literals(password)[0]!];
+  if (secret.length < 3) return partsOf(name.length < 3 ? pair : user);
+  const [plain, short] = [PLAIN.test(name) || isFiller(name), name.length < 8];
+  const real = secret.length >= 8 && !isFiller(secret) && !PLAIN.test(secret) && !/^\d+$/.test(secret);
+  const parts = (real ? plain || short : plain && short) ? partsOf(password) : [...partsOf(user), ...partsOf(password)];
+  return parts.length > 1 ? [pair, ...parts] : parts;
+}
+
+/** The "user:password" that a Basic header holds as base64. */
+function decodedPair(text: string): string | null {
+  if (!/^[\w+/-]+={0,2}$/.test(text)) return null;
+  const pair = Buffer.from(text, "base64").toString().trim();
+  return pair.includes(":") && !/[\0-\x1f\ufffd]/.test(pair) ? pair : null;
+}
+
 let depth = 0;
 
 /** Secrets in the defaults and command substitutions of a value. Substitutions are followed two levels down. */
-function hiddenHit({ defaults, scripts }: ReturnType<typeof resolve>): Hit | null {
-  const inDefaults = defaults.map(([name, value]) => namedSecret(name, value));
+function hiddenHit({ text, defaults, complete, scripts }: ReturnType<typeof resolve>): Hit | null {
+  const inDefaults = [...defaults.map(([name, value]) => namedSecret(name, value)), complete ? null : { label: "credential", parts: [text, UNTOLD] }];
   depth++;
   try {
     return merge([...inDefaults, ...scripts.flatMap((script) => [matchPattern(script), depth > 2 ? null : wordsHit(splitScript(script).commands.flat())])]);
@@ -233,18 +328,24 @@ export function findSecret(key: string, value: string): Hit | null {
   const { text: v } = found;
   if (!v || v === REF) return hiddenHit(found);
   if (/^(https?|wss?):\/\//i.test(v)) return merge([urlHit(v), hiddenHit(found)]);
-  const known = merge([matchPattern(v), hiddenHit(found)]);
-  if (known) return known;
+  const [token, hidden] = [matchPattern(v), hiddenHit(found)];
+  const known = merge([token, hidden]);
+  const authorization = /^authorization$/i.test(key) || /^(Bearer|Basic|token)\s+\S{8,}$/i.test(v);
+  const basic = authorization && /^Basic\s/i.test(v);
+  // One side of a Basic pair says nothing about the other, so both are still read.
+  if (known && !basic) return known;
 
-  if (/^authorization$/i.test(key) || /^(Bearer|Basic|token)\s+\S{8,}$/i.test(v)) {
+  if (authorization) {
     const secret = v.replace(/^[A-Za-z][\w-]*\s+/, "");
     const literal = literals(secret)[0]!;
     const userOnly = /^Basic\s+[^\s:]+:\0$/i.test(v); // a fixed user name with a referenced password
-    const quiet = userOnly || PLACEHOLDER.test(literal) || FILLER.test(literal) || /^(Bearer|Basic|token)$/i.test(literal) || (secret.includes(REF) && literal.length < 8);
-    // Basic holds "user:password" when a command encodes it. Without a real password, the user name is often an API key.
-    const at = /^Basic\s/i.test(v) ? secret.indexOf(":") : -1;
-    const part = [secret.slice(at + 1), secret.slice(0, Math.max(at, 0))].find((text) => literals(text)[0]!.length >= 3);
-    return quiet ? null : { label: "authorization header", parts: partsOf(part ?? secret) };
+    // Basic holds "user:password" when a command encodes it, and base64 when it is written out.
+    const written = basic ? decodedPair(secret) : null;
+    // A filler on one side of a pair does not make the other side one.
+    const filler = isFiller(literal) && !(basic && sidesOf(secret).some(mayBeKey));
+    const quiet = userOnly || filler || (basic && isTemplate(written ?? secret)) || /^(Bearer|Basic|token)$/i.test(literal) || (secret.includes(REF) && literal.length < 8);
+    const parts = written ? [secret, ...pairParts(written)] : basic ? pairParts(secret) : partsOf(secret);
+    return merge([token, quiet ? null : { label: "authorization header", parts }, hidden]);
   }
   if (!SECRET_KEY.test(key) || NOT_SECRET_KEY.test(key)) return null;
   const literal = literals(v)[0]!;
@@ -311,10 +412,12 @@ const COMMON_WORD = /^(postgres|postgresql|mysql|mariadb|mongo|mongodb|redis|rab
 /**
  * Hides secrets that end up in text built from a config, such as a package name read from the wrong argument.
  * A secret of 8 characters or more is hidden anywhere. A shorter one is hidden inside the given names, so a password
- * like "env" does not blank out the report's own words.
+ * like "env" does not blank out the report's own words. When not every secret could be told, all text is hidden.
  */
 export function masker(secrets: Iterable<string>, names: Iterable<string>): (text: string) => string {
-  const known = [...new Set(secrets)].filter((s) => s.length >= 3 && !COMMON_WORD.test(s)).sort((a, b) => b.length - a.length);
+  const all = new Set(secrets);
+  if (all.has(UNTOLD)) return () => MASK;
+  const known = [...all].filter((s) => s.length >= 3 && !COMMON_WORD.test(s)).sort((a, b) => b.length - a.length);
   const replaceAll = (text: string, list: string[]) => list.reduce((out, secret) => out.split(secret).join(MASK), text);
   const hidden = [...new Set([...names].flatMap((name) => [name, JSON.stringify(name).slice(1, -1)]))]
     .map((name) => [name, replaceAll(name, known)] as const)
