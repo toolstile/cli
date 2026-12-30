@@ -60,8 +60,6 @@ const COMMAND = /\s|^[a-z~./][a-z~./_<-]*$/;
 
 /** The most text one printf may print here, so a short format repeated over many arguments cannot stall the audit. */
 const PRINTF_LIMIT = 100_000;
-/** Defaults inside defaults are followed this many levels. */
-const DEFAULT_LEVELS = 20;
 const ESCAPES: Record<string, string> = { n: "\n", t: "\t", r: "\r", "\\": "\\", '"': '"', "'": "'" };
 
 /**
@@ -110,29 +108,78 @@ function printed(script: string): string {
   return text.replace(/(?<!\n)\n+$/, "");
 }
 
+/** Among the parts of a hit, says that not every secret could be told, so the report may not repeat any text of a config. */
+const UNTOLD = "\x02";
+const DEFAULT = /^(?:env:)?([A-Za-z_]\w*):[-=]([^]*)$/;
+
+/**
+ * The text with each ${NAME:-default} replaced by its default and any other ${...} by REF, in one pass. `defaults` holds
+ * the ones with a secret's name. Defaults inside defaults repeat the same text, so there is a limit to what is copied.
+ * `complete` is false past it.
+ */
+function withDefaults(source: string): { text: string; defaults: [name: string, value: string][]; complete: boolean } {
+  const defaults: [string, string][] = [];
+  const last: Record<string, string> = {}; // the last default collected for each strength of name
+  const out: string[] = [];
+  const open: number[] = []; // where in `out` each ${ that may still close is
+  let room = 10_000 + 20 * source.length;
+  let complete = true;
+  /** Joins the pieces after `at` into one. */
+  const inner = (at: number): string => {
+    if (out.length > at + 2) {
+      room -= out.length - at;
+      out.push(out.splice(at + 1).join(""));
+      room -= out[at + 1]!.length;
+    }
+    return out[at + 1] ?? "";
+  };
+  const collect = (name: string, value: string) => {
+    const strength = nameStrength(name);
+    if (!strength || last[strength] === value) return;
+    room -= value.length;
+    last[strength] = value;
+    defaults.push([name, value]);
+  };
+  for (const piece of source.split(/(\$\{(?:(?:env:)?[A-Za-z_]\w*:[-=])?|[{}])/)) {
+    const at = piece === "}" ? open.pop() : undefined;
+    if (at === undefined) {
+      if (piece.startsWith("${")) open.push(out.length);
+      else if (piece === "{") open.length = 0; // a brace of its own keeps everything around it from being a reference
+      if (piece) out.push(piece);
+      continue;
+    }
+    const name = DEFAULT.exec(out[at]!.slice(2))?.[1];
+    if (room < 0 && (!name || nameStrength(name))) complete = false;
+    else if (name && nameStrength(name)) collect(name, inner(at));
+    if (name) {
+      if (out.length === at + 2) out[at] = out.pop()!;
+      else out[at] = "";
+      continue;
+    }
+    // The name itself can come from a default inside it.
+    const m = complete ? DEFAULT.exec(inner(at)) : null;
+    room -= m?.[0].length ?? 0;
+    out.length = at;
+    out.push(m ? m[2]! : REF);
+    if (m) collect(m[1]!, m[2]!);
+  }
+  return { text: out.join(""), defaults, complete };
+}
+
 /**
  * The value with each variable reference replaced by its default, or by REF when it has none, and each command
  * substitution by what it prints. `scripts` holds the commands of those substitutions.
  */
-function resolve(value: string): { text: string; defaults: [name: string, value: string][]; scripts: string[] } {
-  const defaults: [string, string][] = [];
+function resolve(value: string): ReturnType<typeof withDefaults> & { scripts: string[] } {
   const scripts: string[] = [];
   const plain = replaceSubstitutions(value.trim(), (script, whole) => {
     if (!COMMAND.test(script)) return whole;
     scripts.push(script);
     return replaceSubstitutions(printed(script), printed);
   });
-  let text = replaceSubstitutions(plain, (script, whole) => (COMMAND.test(script) ? REF : whole)).replace(/(?<!\$)\{(?:env|file):[^{}]+\}/g, REF);
-  for (let before = "", level = 0; before !== text && level < DEFAULT_LEVELS; level++) {
-    before = text;
-    text = text.replace(/\$\{([^{}]*)\}/g, (_all, inner: string) => {
-      const m = /^(?:env:)?([A-Za-z_]\w*):[-=]([^]*)$/.exec(inner);
-      if (!m) return REF;
-      defaults.push([m[1]!, m[2]!]);
-      return m[2]!;
-    });
-  }
-  return { text: text.replace(BARE_REF, `$1${REF}`), defaults, scripts };
+  const source = replaceSubstitutions(plain, (script, whole) => (COMMAND.test(script) ? REF : whole)).replace(/(?<!\$)\{(?:env|file):[^{}]+\}/g, REF);
+  const { text, ...found } = withDefaults(source);
+  return { text: text.replace(BARE_REF, `$1${REF}`), ...found, scripts };
 }
 
 export const resolved = (value: string) => resolve(value).text;
@@ -267,8 +314,8 @@ function decodedPair(text: string): string | null {
 let depth = 0;
 
 /** Secrets in the defaults and command substitutions of a value. Substitutions are followed two levels down. */
-function hiddenHit({ defaults, scripts }: ReturnType<typeof resolve>): Hit | null {
-  const inDefaults = defaults.map(([name, value]) => namedSecret(name, value));
+function hiddenHit({ text, defaults, complete, scripts }: ReturnType<typeof resolve>): Hit | null {
+  const inDefaults = [...defaults.map(([name, value]) => namedSecret(name, value)), complete ? null : { label: "credential", parts: [text, UNTOLD] }];
   depth++;
   try {
     return merge([...inDefaults, ...scripts.flatMap((script) => [matchPattern(script), depth > 2 ? null : wordsHit(splitScript(script).commands.flat())])]);
@@ -365,10 +412,12 @@ const COMMON_WORD = /^(postgres|postgresql|mysql|mariadb|mongo|mongodb|redis|rab
 /**
  * Hides secrets that end up in text built from a config, such as a package name read from the wrong argument.
  * A secret of 8 characters or more is hidden anywhere. A shorter one is hidden inside the given names, so a password
- * like "env" does not blank out the report's own words.
+ * like "env" does not blank out the report's own words. When not every secret could be told, all text is hidden.
  */
 export function masker(secrets: Iterable<string>, names: Iterable<string>): (text: string) => string {
-  const known = [...new Set(secrets)].filter((s) => s.length >= 3 && !COMMON_WORD.test(s)).sort((a, b) => b.length - a.length);
+  const all = new Set(secrets);
+  if (all.has(UNTOLD)) return () => MASK;
+  const known = [...all].filter((s) => s.length >= 3 && !COMMON_WORD.test(s)).sort((a, b) => b.length - a.length);
   const replaceAll = (text: string, list: string[]) => list.reduce((out, secret) => out.split(secret).join(MASK), text);
   const hidden = [...new Set([...names].flatMap((name) => [name, JSON.stringify(name).slice(1, -1)]))]
     .map((name) => [name, replaceAll(name, known)] as const)

@@ -231,6 +231,46 @@ describe("secrets in arguments, URLs and defaults", () => {
     for (const before of ["", "DSN=", "1-", "_a-"]) expect(findSecret("DB", `${before}${"a".repeat(length)}://app:hunter@db.example.com/app`)?.parts, before).toEqual(["hunter"]);
   });
 
+  const nest = (levels: number, name: (level: number) => string, own = "") =>
+    Array.from({ length: levels }, (_, i) => `\${${name(i)}:-${own}`).join("") + "allletterskey" + "}".repeat(levels);
+  describe.each([1, 20, 21, 500, 5000])("a key inside %i defaults", (levels) => {
+    it.each<[string, string, (level: number) => string]>([
+      ["a variable with a secret's name", "API_TOKEN", () => "A"],
+      ["defaults with a secret's name", "OTHER", () => "A_TOKEN"],
+      ["defaults with different names", "OTHER", (level) => ["A_TOKEN", "env:B", "C_SECRET"][level % 3]!],
+    ])("is hidden in the server's name: %s", (_name, key, name) => {
+      const value = nest(levels, name);
+      expect(findSecret(key, value)?.parts).toEqual(["allletterskey"]);
+      const out = named("prod-allletterskey", { command: "x", env: { [key]: value } });
+      expect(out).not.toContain("allletterskey");
+      expect(out).toContain("prod-••••");
+    });
+  });
+  it("hides the text of each level of defaults with a secret's name", () => {
+    const value = nest(30, () => "A_TOKEN", "ab");
+    for (const level of [1, 9, 10, 29, 30]) {
+      const inside = "ab".repeat(level) + "allletterskey";
+      expect(named(`prod-${inside}`, { command: "x", env: { OTHER: value } }), String(level)).toContain("prod-••••");
+    }
+  });
+  it("hides every name when defaults hold too much text to read each of them", () => {
+    const value = nest(5000, () => "A_TOKEN", "ab");
+    for (const level of [0, 1, 2500, 5000]) {
+      const inside = "ab".repeat(level) + "allletterskey";
+      const out = named(`prod-${inside}`, { command: "x", env: { OTHER: value } });
+      expect(out).not.toContain("allletterskey");
+      expect(out).not.toContain("prod-");
+      expect(out).toContain("Plaintext secrets");
+    }
+  });
+  it.each<[string, string[]]>([
+    ["${${X:-A_TOKEN}:-allletterskey}", ["allletterskey"]],
+    ["${input:${A_TOKEN:-allletterskey}}", ["allletterskey"]],
+    ["{${A_TOKEN:-allletterskey}}", ["allletterskey"]],
+    ["${B:-${A_TOKEN:-allletterskey}", ["allletterskey"]],
+    ["${A_TOKEN:-allletters${B}key42}", ["allletters", "key42"]],
+  ])("reads the default in %s", (value, parts) => expect(findSecret("OTHER", value)?.parts).toEqual(parts));
+
   it("hides a whole signed token, also when its first part holds the start of another", () => {
     const part = (text: string) => Buffer.from(text).toString("base64url");
     const token = `${part('{"alg":"HS256"}')}-${part('{"typ":"JWT"}')}.${part('{"sub":"1234567890"}')}.${"a1B2".repeat(8)}`;
@@ -269,6 +309,9 @@ describe("secrets in arguments, URLs and defaults", () => {
     ["token starts before two parts", (n) => env(`${"-eyJa".repeat(n / 5)}.eyJaaaaaaaaaa.a`)],
     ["open angle brackets", (n) => env("<".repeat(n))],
     ["nested defaults", (n) => env("${A:-a".repeat(n / 7) + "}".repeat(n / 7))],
+    ["nested defaults with a secret's name", (n) => env("${A_TOKEN:-".repeat(n / 20) + "a1".repeat(n / 4) + "}".repeat(n / 20))],
+    ["nested defaults with a secret's name and their own text", (n) => env("${A_TOKEN:-ab".repeat(n / 13) + "}".repeat(n / 13))],
+    ["nested names", (n) => env("${".repeat(n / 8) + "A" + ":-A}".repeat(n / 8))],
     ["a line break in a fragment", (n) => ({ url: `https://${"a".repeat(n)}#\nb` })],
     ["slashes in a URL", (n) => ({ url: `https://a.example.com/${"/".repeat(n)}a` })],
     ["a long host with many path parts", (n) => ({ url: `https://${"a.".repeat(n / 4)}/${"u/".repeat(n / 4)}` })],
