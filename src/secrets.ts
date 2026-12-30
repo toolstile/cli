@@ -98,9 +98,10 @@ function printed(script: string): string {
     .map((words) => (/^(command|builtin)$/.test(words[0]!) ? words.slice(1) : words))
     .map(([program = "", ...args]) => [program.split("/").pop()!, ...args]);
   if (!first || !/^(echo|printf)$/.test(first[0]!) || rest.some(([command]) => !/^(base64|openssl|tr|cat|xxd)$/.test(command!))) return REF;
-  const [program, ...args] = first;
+  // Marked before words are joined, so the text after a variable is not read as part of its name.
+  const [program, ...args] = first.map((word) => word.replace(/\$\w+/g, REF));
   const text = program === "printf" ? formatted(args) : args.filter((word) => !/^-[neE]+$/.test(word)).join(" ");
-  return text.replace(/\n+$/, "").replace(/\$\w+/g, REF);
+  return text.replace(/\n+$/, "");
 }
 
 /**
@@ -240,9 +241,10 @@ export function findSecret(key: string, value: string): Hit | null {
     const literal = literals(secret)[0]!;
     const userOnly = /^Basic\s+[^\s:]+:\0$/i.test(v); // a fixed user name with a referenced password
     const quiet = userOnly || PLACEHOLDER.test(literal) || FILLER.test(literal) || /^(Bearer|Basic|token)$/i.test(literal) || (secret.includes(REF) && literal.length < 8);
-    // Basic holds "user:password" when a command encodes it; only the password is secret then.
-    const password = /^Basic\s/i.test(v) ? secret.slice(secret.indexOf(":") + 1) : secret;
-    return quiet ? null : { label: "authorization header", parts: partsOf(literals(password)[0]!.length < 3 ? secret : password) };
+    // Basic holds "user:password" when a command encodes it. Without a real password, the user name is often an API key.
+    const at = /^Basic\s/i.test(v) ? secret.indexOf(":") : -1;
+    const part = [secret.slice(at + 1), secret.slice(0, Math.max(at, 0))].find((text) => literals(text)[0]!.length >= 3);
+    return quiet ? null : { label: "authorization header", parts: partsOf(part ?? secret) };
   }
   if (!SECRET_KEY.test(key) || NOT_SECRET_KEY.test(key)) return null;
   const literal = literals(v)[0]!;
