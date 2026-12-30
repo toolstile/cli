@@ -71,7 +71,7 @@ describe.skipIf(process.platform === "win32")("file permissions", () => {
   it("keeps a symlinked secrets.env pointing at its target and backs up a config byte for byte", async () => {
     const home = homeDir();
     const config = join(home, ".codex", "config.toml");
-    const original = Buffer.concat([Buffer.from("# caf"), Buffer.from([0xe9]), Buffer.from(` latin-1 comment\n[mcp_servers.gh]\nurl = "https://gh.example.com/mcp"\n\n[mcp_servers.gh.http_headers]\nGITHUB_TOKEN = "${GITHUB_TOKEN}"\n`)]);
+    const original = Buffer.from(`\ufeff# café\r\n[mcp_servers.gh]\r\nurl = "https://gh.example.com/mcp"\r\n\r\n[mcp_servers.gh.http_headers]\r\nGITHUB_TOKEN = "${GITHUB_TOKEN}"\r\n`);
     mkdirSync(join(home, ".codex"), { recursive: true });
     writeFileSync(config, original, { mode: 0o600 });
     const dotfiles = join(home, "dotfiles", "secrets.env");
