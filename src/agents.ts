@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { atomicWrite, fileText, withFileLock } from "./file-lock.js";
+import { atomicWrite, fileText, isEditable, utf8Text, withFileLock } from "./file-lock.js";
 import { canonical, isObject, jsonIndent } from "./json.js";
 import { parseConfig } from "./parse.js";
 import { CLIENT_NAMES, type TargetFormat, userTargets } from "./sources.js";
@@ -132,8 +132,8 @@ export const writeEntry = (target: Target, command: { command: string; args: str
 function writeTomlEntry(target: Target, command: { command: string; args: string[] } | null): WriteResult {
   const refuse = (reason: string) => new ManualEditError(target, reason, command ? tomlEntry(command) : "");
   const raw = existsSync(target.path) ? readFileSync(target.path) : Buffer.alloc(0);
-  const text = raw.toString("utf8");
-  if (!Buffer.from(text).equals(raw)) throw refuse("it is not valid UTF-8");
+  const text = utf8Text(raw);
+  if (text === null) throw refuse("it is not valid UTF-8");
   let before: Record<string, unknown>;
   try { before = parseConfig(target.path, text) as Record<string, unknown>; }
   catch { throw refuse("its TOML could not be parsed"); }
@@ -174,6 +174,7 @@ function writeEntryLocked(target: Target, command: { command: string; args: stri
   const existing = servers[ENTRY];
   if (entry ? JSON.stringify(existing) === JSON.stringify(entry) : existing === undefined || !isProxyEntry(existing))
     return "unchanged";
+  if (!isEditable(target.path)) throw new ManualEditError(target, "it is not valid UTF-8", snippet);
   try { JSON.parse(text || "{}"); }
   catch { throw new ManualEditError(target, "it contains comments", snippet); }
   if (entry) servers[ENTRY] = entry;

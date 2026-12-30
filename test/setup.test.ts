@@ -293,6 +293,16 @@ describe.each(["codex", "grok"] as const)("editing %s config.toml", (client) => 
     expect(existsSync(t.backups)).toBe(false);
   });
 
+  it("refuses a JSON config that is not valid UTF-8", () => {
+    const t = target("cursor");
+    put(t.path, "");
+    const latin1 = Buffer.from('{ "note": "caf\xe9", "mcpServers": {} }', "latin1");
+    writeFileSync(t.path, latin1);
+    expect(refusal(() => writeEntry(t, command()))).toMatch(/not valid UTF-8/);
+    expect(writeEntry(t, null)).toBe("unchanged");
+    expect(readFileSync(t.path)).toEqual(latin1);
+  });
+
   it("compares the whole document around the entry", () => {
     const ours = { ...command() };
     const doc = (extra: object, toolstile?: object) => ({ model: "o3", mcp_servers: { gh: { command: "gh" }, ...(toolstile && { toolstile }) }, ...extra });

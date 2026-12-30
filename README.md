@@ -76,11 +76,12 @@ you pick which to apply (space toggles, enter applies):
 Everything else (secrets in arguments, URLs or `${VAR:-default}` values, Codex
 `env` values, because Codex cannot pass a variable on under another name, Claude
 Desktop and Cline, which cannot read variables, Antigravity, which documents no variable references,
-Devin Desktop, Windows, `http://` servers, Docker images, broad
-filesystem roots and auto-approve lists) is listed with what to change by hand.
+Devin Desktop, Windows, `http://` servers, containers with host-level access,
+Docker images, broad filesystem roots and auto-approve lists) is listed with what to change by hand.
 
 Each edited file is checked before it is written: it must parse to exactly the
-planned result, or it is left alone. JSON files keep their comments and layout;
+planned result, or it is left alone. So is a file that is not valid UTF-8; when
+that is your shell profile or `secrets.env`, no secret is moved. JSON files keep their comments and layout;
 a Codex server's table is rewritten in place. The original files are copied to
 `~/.config/toolstile/backups/` first. They still hold the old secrets, so delete
 them once your agents work. After moving secrets, open a new terminal and restart
@@ -227,7 +228,8 @@ relays the agent's MCP messages to Toolstile using that agent's own token, which
 lives only in the CLI's credentials file (`~/.config/toolstile/credentials.json`,
 readable by you alone; `%APPDATA%\toolstile` on Windows). No token is written
 into the agent's config, so `toolstile audit` has nothing to flag. JSON configs
-with comments are not rewritten; setup prints the entry to add yourself. In the
+with comments are not rewritten, and neither is a config that is not valid UTF-8;
+setup prints the entry to add yourself. In the
 `config.toml` of Codex and Grok Build only the `toolstile` server changes: setup
 checks the edited file before it writes it, refuses if anything else would
 change, and first copies the original to `~/.config/toolstile/backups/`, readable
@@ -331,6 +333,7 @@ claude mcp add --transport http toolstile http://127.0.0.1:4310/mcp
 | `server install [--edge \| --release <tag>] [--from <file>]` | Installs the latest release, the edge build of the newest main, a named release or a file you built |
 | `server upgrade` | Refuses while the server runs; backs up the instance, then installs the latest release and keeps the previous executable |
 | `server uninstall` | Removes the executable; your data and backups stay |
+| `server reset-password <you@example.com>` | Sets a new password for an account that cannot sign in. Run `server stop` first. It asks for the password in the terminal, signs out every browser and removes the account's recovery codes and other sign-in methods, such as Google or GitHub. Agents stay connected unless you choose to disconnect them. Needs a server version after 0.5.0; `server version` shows yours |
 | `server bootstrap`, `operator`, `backup`, `restore`, `version` | Run the server's own commands |
 
 Builds exist for macOS on Apple silicon and Linux (x64 and arm64). The executable

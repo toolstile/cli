@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, expect, it } from "vite-plus/test";
@@ -224,6 +224,80 @@ describe("audit --fix", () => {
     expect(await runFix({ ...opts(home), stdin: new PassThrough(), stdout, style: style(false), yes: true, dryRun: false })).toBe(0);
     expect(text).toMatch(/Grade B 83 → Grade A 100\/100/);
     expect(text).not.toContain(GITHUB_TOKEN);
+  });
+
+  describe("files that are not valid UTF-8", () => {
+    const latin1 = Buffer.from("# caf\xe9\n", "latin1");
+    const reasons = (result: ReturnType<typeof applyFixes>) => result.failed.map((f) => f.reason);
+    const secretsFile = (home: string) => join(home, ".config", "toolstile", "secrets.env");
+
+    it.each<[string, string[], string, string]>([
+      ["TOML", [".grok", "config.toml"], `[mcp_servers.gh]\ncommand = "x"\nenv = { GITHUB_TOKEN = "${GITHUB_TOKEN}" }\n`, "# caf\xe9\n"],
+      ["JSON", [".cursor", "mcp.json"], JSON.stringify({ mcpServers: { gh: { command: "x", env: { GITHUB_TOKEN } } } }), "\n// caf\xe9\n"],
+    ])("leaves a %s config as it is and saves none of its secrets", async (_name, path, text, comment) => {
+      const home = homeDir();
+      const file = join(home, ...path);
+      put(file, text, 0o600);
+      appendFileSync(file, Buffer.from(comment, "latin1"));
+      const before = readFileSync(file);
+      const plan = await planFixes(opts(home));
+      const result = applyFixes(plan, plan.fixes, { home });
+      expect(reasons(result)).toEqual(["the file is not valid UTF-8"]);
+      expect(result.applied).toEqual([]);
+      expect(readFileSync(file)).toEqual(before);
+      expect(existsSync(join(home, ".config", "toolstile"))).toBe(false);
+      expect(existsSync(join(home, ".zshrc"))).toBe(false);
+    });
+
+    it.each([[".zshrc"], [".config/toolstile/secrets.env"]])("moves no secret when ~/%s is one, and still pins packages", async (name) => {
+      const home = homeDir();
+      const cursor = join(home, ".cursor", "mcp.json");
+      put(cursor, { mcpServers: { gh: { command: "npx", args: ["-y", "gh-mcp"], env: { GITHUB_TOKEN } } } }, 0o600);
+      put(join(home, name), "", 0o600);
+      appendFileSync(join(home, name), latin1);
+      const plan = await planFixes(opts(home));
+      const result = applyFixes(plan, plan.fixes, { home });
+      expect(reasons(result)).toEqual([`~/${name} is not valid UTF-8`]);
+      expect(JSON.parse(read(cursor)).mcpServers.gh).toEqual({ command: "npx", args: ["-y", "gh-mcp@1.4.2"], env: { GITHUB_TOKEN } });
+      expect(readFileSync(join(home, name))).toEqual(latin1);
+      expect(existsSync(name === ".zshrc" ? secretsFile(home) : join(home, ".zshrc"))).toBe(false);
+    });
+
+    it("moves secrets when the profile already loads them, since it is not edited", async () => {
+      const home = homeDir();
+      put(join(home, ".cursor", "mcp.json"), { mcpServers: { gh: { command: "x", env: { GITHUB_TOKEN } } } }, 0o600);
+      put(join(home, ".zshrc"), ". ~/.config/toolstile/secrets.env\n");
+      appendFileSync(join(home, ".zshrc"), latin1);
+      const before = readFileSync(join(home, ".zshrc"));
+      const plan = await planFixes(opts(home));
+      expect(applyFixes(plan, plan.fixes, { home }).failed).toEqual([]);
+      expect(read(secretsFile(home))).toContain(GITHUB_TOKEN);
+      expect(readFileSync(join(home, ".zshrc"))).toEqual(before);
+    });
+  });
+
+  it("lists what it cannot fix for every rule of the audit", async () => {
+    const home = homeDir();
+    const only = async (server: Record<string, unknown>) => {
+      put(join(home, ".cursor", "mcp.json"), { mcpServers: { s: server } }, 0o600);
+      const plan = await planFixes(opts(home));
+      expect(plan.fixes).toEqual([]);
+      return [audit(opts(home)).findings.map((f) => `${f.rule} ${f.severity}`), plan.manual.map((m) => `${m.severity} ${m.subject}: ${m.reason}`)];
+    };
+    const image = "ghcr.io/acme/mcp:1.0.0";
+    expect(await only({ command: "docker", args: ["run", "--privileged", image] })).toEqual([
+      ["privileged-container high"], ["high s (Cursor) runs with --privileged: remove it unless the server truly needs it"],
+    ]);
+    expect(await only({ command: "docker", args: ["run", "--network", "host", "-v", "/var/run/docker.sock:/s", image] })).toEqual([
+      ["privileged-container high"], ["high s (Cursor) runs with --network=host, the Docker socket: remove them unless the server truly needs them"],
+    ]);
+    expect(await only({ command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem@1.0.0", "/", "~"] })).toEqual([
+      ["broad-filesystem medium"], ["medium s (Cursor) can read everything in /, ~: allow only the project folders the agent needs"],
+    ]);
+    expect(await only({ url: "http://mcp.example.com/mcp" })).toEqual([["insecure-transport high"], [expect.stringContaining("switch to https://")]]);
+    expect(await only({ command: "docker", args: ["run", "acme/mcp"] })).toEqual([["unpinned-package medium"], [expect.stringContaining("pin an image digest")]]);
+    expect(await only({ command: "x", alwaysAllow: ["a"] })).toEqual([["auto-approved-tools low"], [expect.stringContaining("keep only read-only tools")]]);
+    expect(await only({ command: "x", args: ["--token", "argument-value-3"] })).toEqual([["plaintext-secret high"], [expect.stringContaining("Pass it in env")]]);
   });
 
   it("hides a secret that is also the server's name in the list of changes", async () => {

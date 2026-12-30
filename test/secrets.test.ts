@@ -2,6 +2,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vite-plus/test";
 import { audit } from "../src/index.js";
 import { renderJson, renderReport, style } from "../src/report.js";
+import { findSecret } from "../src/secrets.js";
 import { API_KEY, GITHUB_TOKEN, put, useTempDir } from "./helpers.js";
 
 const homeDir = useTempDir("toolstile-secrets-");
@@ -84,6 +85,9 @@ describe("secrets in arguments, URLs and defaults", () => {
     ["a nested substitution", sh('x -H "X-Api-Key: $(cat $(dirname $0)/example-token-1)"')],
     ["an encoded pair of variables", sh('x --header "Authorization: Basic $(printf %s "$API_USER:$API_PASSWORD" | base64)"')],
     ["an encoded password after a fixed user name", sh('x --header "Authorization: Basic $(printf %s "example-user:$API_PASSWORD" | base64)"')],
+    ["a user name and a password given to printf", sh(`x --header "Authorization: Basic $(printf '%s:%s' 'me@example.com' "$API_PASSWORD" | base64)"`)],
+    ["a printed line", sh(`x --header "Authorization: Basic $(printf -- '%s:%s\\n' 'me@example.com' "$API_PASSWORD" | base64)"`)],
+    ["a user name and a password in the format", sh(`x --header "Authorization: Basic $(printf "me@example.com:$API_PASSWORD" | base64)"`)],
     ["an encoded password read from a file", sh('x --header "Authorization: Basic $(/bin/echo -n "example-user:$(cat ~/password)" | /usr/bin/base64)"')],
     ["a URL parameter", sh(`x "${REMOTE}?api_key=$(cat ~/.config/example/token)"`)],
     ["a URL path", sh(`x https://mcp.example.com/s/$(get-secret example-token-1)/mcp`)],
@@ -121,6 +125,33 @@ describe("secrets in arguments, URLs and defaults", () => {
     const { found, out } = check(sh(text));
     expect(found).toEqual(["plaintext-secret args[1]"]);
     expect(out).not.toContain(secret);
+  });
+
+  const basic = (print: string) => findSecret("Authorization", `Basic $(${print} | base64)`)?.parts;
+  it.each<[string, string, string[] | undefined]>([
+    ["a variable password", `printf '%s:%s' 'me@example.com' "$API_PASSWORD"`, undefined],
+    ["a variable password in braces", `printf '%s:%s' 'me@example.com' "\${API_PASSWORD}"`, undefined],
+    ["a password from a command", `printf '%s:%s' 'me@example.com' "$(cat ~/password)"`, undefined],
+    ["a command with a % in the format", `printf "$(date +%s):%s" "$API_PASSWORD"`, undefined],
+    ["a missing password", "printf '%s:%s' \"$API_USER\"", undefined],
+    ["a password", `printf '%s:%s' 'me@example.com' '${LITERAL}'`, [LITERAL]],
+    ["a password after --", `printf -- '%s:%s\\n' me@example.com ${LITERAL}`, [LITERAL]],
+    ["a password after a variable user name", `printf '%s:%s' "$API_USER" ${LITERAL}`, [LITERAL]],
+    ["a password in the format", `printf 'me@example.com:${LITERAL}'`, [LITERAL]],
+    ["a password with a percent sign", `printf '%s:%%${LITERAL}' me@example.com`, [`%${LITERAL}`]],
+    ["a password with a % in an argument", `printf '%s:%s' me@example.com '%s${LITERAL}'`, [`%s${LITERAL}`]],
+    ["a format repeated over its arguments", `printf '%s' me@example.com : ${LITERAL}`, [LITERAL]],
+    ["a padded password", `printf '%s:%-20s' me@example.com ${LITERAL}`, [LITERAL]],
+    ["a password echoed after a user name", `echo -n 'me@example.com:${LITERAL}'`, [LITERAL]],
+    ["a format in a variable", `printf "$FORMAT" "$API_USER" ${LITERAL}`, [LITERAL]],
+    ["a numbered conversion", `printf '%2$s:%1$s' ${LITERAL} "$API_USER"`, [LITERAL]],
+    ["an escape it does not read", `printf '%s\\072%s' "$API_USER" ${LITERAL}`, [LITERAL]],
+  ])("reads what printf prints: %s", (_name, print, parts) => expect(basic(print)).toEqual(parts));
+
+  it("reads a long printf format with many arguments quickly", () => {
+    const started = Date.now();
+    expect(basic(`printf '%s${"a".repeat(50_000)}' ${"x ".repeat(50_000)}${LITERAL}`)).toContain(LITERAL);
+    expect(Date.now() - started).toBeLessThan(5000);
   });
 
   it("still reports a password with backticks in it", () =>

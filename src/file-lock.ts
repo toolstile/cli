@@ -2,12 +2,26 @@ import { randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 
-export function fileText(path: string): string | null {
-  try { return readFileSync(path, "utf8"); }
+/** The text of a file that is to be edited, or null when it is not valid UTF-8, since writing it back would change those bytes. */
+export function utf8Text(raw: Buffer): string | null {
+  const text = raw.toString("utf8");
+  return Buffer.from(text).equals(raw) ? text : null;
+}
+
+function fileBytes(path: string): Buffer | null {
+  try { return readFileSync(path); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
   }
+}
+
+export const fileText = (path: string): string | null => fileBytes(path)?.toString("utf8") ?? null;
+
+/** Whether a file can be edited as text; one that does not exist yet can. */
+export function isEditable(path: string): boolean {
+  const raw = fileBytes(path);
+  return raw === null || utf8Text(raw) !== null;
 }
 
 /**
@@ -63,6 +77,7 @@ export const updateText = (link: string, update: (text: string | null) => string
   withFileLock(link, () => {
     const next = update(fileText(link));
     if (next === null) return false;
+    if (!isEditable(link)) throw new Error(`${link} is not valid UTF-8, so it was not changed.`);
     atomicWrite(link, next, mode);
     return true;
   });

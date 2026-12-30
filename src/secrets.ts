@@ -55,6 +55,40 @@ const BARE_REF = /^([A-Za-z][\w-]*\s+)?(?:\$(?:env:)?[A-Za-z_]\w*|%[A-Za-z_]\w*%
 /** Tells a command from the characters a generated password can hold between two backticks. */
 const COMMAND = /\s|^[a-z~./][a-z~./_<-]*$/;
 
+/** The most text one printf may print here, so a short format repeated over many arguments cannot stall the audit. */
+const PRINTF_LIMIT = 100_000;
+const ESCAPES: Record<string, string> = { n: "\n", t: "\t", r: "\r", "\\": "\\", '"': '"', "'": "'" };
+
+/**
+ * What printf prints for a format and its arguments, with the format repeated until no argument is left. When that
+ * cannot be told, the words of the format and the arguments, kept apart so that each is checked on its own.
+ */
+function formatted(words: string[]): string {
+  const [first = "", ...args] = words[0] === "--" ? words.slice(1) : words;
+  // A % inside a substitution belongs to the command in it, not to this format.
+  const held: string[] = [];
+  const format = replaceSubstitutions(first, (_script, whole) => `\x01${held.push(whole) - 1}\x01`);
+  const restore = (text: string) => text.replace(/\x01(\d+)\x01/g, (mark, i: string) => held[Number(i)] ?? mark);
+  const unknown = () =>
+    restore([...format.split(/%[^%a-zA-Z]*[a-zA-Z]|\\./).filter((part) => /\w/.test(part)), ...args.filter(Boolean)].join(REF));
+
+  let out = "";
+  let next = 0;
+  let clear = true;
+  for (let pass = 1; pass === 1 || next < args.length; pass++) {
+    const before = next;
+    out += format.replace(/%(%|[-+ #0]*\d*(?:\.\d*)?[a-zA-Z])?|\\([^])?/g, (_all, conversion?: string, escape?: string) => {
+      if (conversion === "%") return "%";
+      if (conversion && /[sbqcdiouxXeEfFgG]$/.test(conversion)) return args[next++] ?? "";
+      const char = ESCAPES[escape ?? ""];
+      if (char === undefined) clear = false;
+      return char ?? "";
+    });
+    if (!clear || (next === before && args.length) || out.length + pass * first.length > PRINTF_LIMIT) return unknown();
+  }
+  return restore(out);
+}
+
 /**
  * What a command substitution puts in its place: REF, or the text when it only prints one, also when that text is
  * then encoded.
@@ -64,7 +98,9 @@ function printed(script: string): string {
     .map((words) => (/^(command|builtin)$/.test(words[0]!) ? words.slice(1) : words))
     .map(([program = "", ...args]) => [program.split("/").pop()!, ...args]);
   if (!first || !/^(echo|printf)$/.test(first[0]!) || rest.some(([command]) => !/^(base64|openssl|tr|cat|xxd)$/.test(command!))) return REF;
-  return first.slice(1).filter((word) => !/^-[neE]+$|^(%s(\\n)?)+$/.test(word)).join(" ").replace(/\$\w+/g, REF);
+  const [program, ...args] = first;
+  const text = program === "printf" ? formatted(args) : args.filter((word) => !/^-[neE]+$/.test(word)).join(" ");
+  return text.replace(/\n+$/, "").replace(/\$\w+/g, REF);
 }
 
 /**
@@ -204,7 +240,9 @@ export function findSecret(key: string, value: string): Hit | null {
     const literal = literals(secret)[0]!;
     const userOnly = /^Basic\s+[^\s:]+:\0$/i.test(v); // a fixed user name with a referenced password
     const quiet = userOnly || PLACEHOLDER.test(literal) || FILLER.test(literal) || /^(Bearer|Basic|token)$/i.test(literal) || (secret.includes(REF) && literal.length < 8);
-    return quiet ? null : { label: "authorization header", parts: partsOf(secret) };
+    // Basic holds "user:password" when a command encodes it; only the password is secret then.
+    const password = /^Basic\s/i.test(v) ? secret.slice(secret.indexOf(":") + 1) : secret;
+    return quiet ? null : { label: "authorization header", parts: partsOf(literals(password)[0]!.length < 3 ? secret : password) };
   }
   if (!SECRET_KEY.test(key) || NOT_SECRET_KEY.test(key)) return null;
   const literal = literals(v)[0]!;

@@ -263,7 +263,7 @@ function containerOptions([command, ...rest]: string[]): [name: string, value: s
   return running ? out : [];
 }
 
-function containerRisks(s: ServerEntry): string[] {
+export function containerRisks(s: ServerEntry): string[] {
   const { own, scripted, unsplit } = commandsOf(s);
   const runs = [own.list, ...scripted.map(({ list }) => list.slice(Math.max(0, list.findIndex((w) => CONTAINER.test(base(w))))))];
   const risks = runs.flatMap(containerOptions).flatMap(([name, value]) => {
@@ -283,7 +283,7 @@ function containerRisks(s: ServerEntry): string[] {
   return [...new Set(risks)];
 }
 
-function broadRoots(s: ServerEntry, home: string): string[] {
+export function broadRoots(s: ServerEntry, home: string): string[] {
   const pkg = packageOf(s);
   if (!pkg || !/server-filesystem|mcp-server-filesystem|filesystem-mcp/i.test(pkg.name)) return [];
   const homes = new Set([home, home.replace(/\/+$/, ""), "~", "~/", "$HOME", "${HOME}", "%USERPROFILE%"]);

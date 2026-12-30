@@ -3,8 +3,8 @@ import { basename, dirname, join } from "node:path";
 import { applyEdits, modify } from "jsonc-parser";
 import { stringify as stringifyToml } from "smol-toml";
 import { withoutTomlTable } from "./agents.js";
-import { groupBy, insecureRemote, isPinned, maskerFor, packageOf, posixQuote, type Secret, secretsOf, serverLabel, SEVERITY_ORDER, shellPath, words } from "./checks.js";
-import { atomicWrite, fileText, updateText, writeText } from "./file-lock.js";
+import { broadRoots, containerRisks, groupBy, insecureRemote, isPinned, maskerFor, packageOf, posixQuote, type Secret, secretsOf, serverLabel, SEVERITY_ORDER, shellPath, words } from "./checks.js";
+import { atomicWrite, fileText, isEditable, updateText, utf8Text, writeText } from "./file-lock.js";
 import { audit, auditDiscovery } from "./index.js";
 import { canonical, isObject, jsonIndent } from "./json.js";
 import { parseConfig } from "./parse.js";
@@ -311,6 +311,12 @@ export async function planFixes(opts: PlanOptions, discovery?: Discovery): Promi
     }
     if (insecureRemote(s))
       manual.push({ severity: "high", subject: `${serverLabel(s)} uses http://`, reason: "switch to https:// if the server offers it" });
+    const risks = containerRisks(s);
+    if (risks.length)
+      manual.push({ severity: "high", subject: `${serverLabel(s)} runs with ${risks.join(", ")}`, reason: `remove ${risks.length === 1 ? "it" : "them"} unless the server truly needs ${risks.length === 1 ? "it" : "them"}` });
+    const roots = broadRoots(s, opts.home);
+    if (roots.length)
+      manual.push({ severity: "medium", subject: `${serverLabel(s)} can read everything in ${roots.join(", ")}`, reason: "allow only the project folders the agent needs" });
     if (s.autoApproved.length)
       manual.push({ severity: "low", subject: `${serverLabel(s)} auto-approves ${s.autoApproved.length} tools`, reason: "keep only read-only tools on its list" });
   }
@@ -428,7 +434,14 @@ interface ApplyResult {
 
 export function applyFixes(plan: Plan, chosen: Fix[], opts: { home: string; now?: Date }): ApplyResult {
   const failed: ApplyResult["failed"] = [];
-  const byFile = groupBy(chosen, (fix) => fix.file);
+  const loadsSecrets = (profile: string) => profile.includes(shellPath(plan.secretsFile, opts.home)) || profile.includes(plan.secretsFile);
+  const moving = chosen.filter((fix) => fix.secrets.length);
+  if (moving.length) {
+    const profile = plan.profile && !loadsSecrets(fileText(plan.profile.path) ?? "") ? [plan.profile.path] : [];
+    const refused = [plan.secretsFile, ...profile].find((path) => !isEditable(path));
+    if (refused) for (const fix of moving) failed.push({ fix, reason: `${tildify(refused, opts.home)} is not valid UTF-8` });
+  }
+  const byFile = groupBy(chosen.filter((fix) => !failed.some((f) => f.fix === fix)), (fix) => fix.file);
 
   const texts = new Map<string, { raw: Buffer; before: string; after: string }>();
   for (const [file, fixes] of byFile) {
@@ -436,7 +449,8 @@ export function applyFixes(plan: Plan, chosen: Fix[], opts: { home: string; now?
     if (!ops.length) continue;
     try {
       const raw = readFileSync(file);
-      const before = raw.toString("utf8");
+      const before = utf8Text(raw);
+      if (before === null) throw new Error("the file is not valid UTF-8");
       const after = editedText(file, before, ops);
       if (after !== before) texts.set(file, { raw, before, after });
     } catch (error) {
@@ -465,7 +479,7 @@ export function applyFixes(plan: Plan, chosen: Fix[], opts: { home: string; now?
       const mode = existsSync(plan.profile.path) ? statSync(plan.profile.path).mode & 0o777 : 0o644;
       profileAdded = updateText(plan.profile.path, (current) => {
         const profile = current ?? "";
-        if (profile.includes(shellPath(plan.secretsFile, opts.home)) || profile.includes(plan.secretsFile)) return null;
+        if (loadsSecrets(profile)) return null;
         return `${profile}${profile && !profile.endsWith("\n") ? "\n" : ""}\n${plan.profile!.line}\n`;
       });
       if (profileAdded) chmodSync(plan.profile.path, mode);

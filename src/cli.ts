@@ -152,6 +152,7 @@ Usage
   npx toolstile server install [--edge | --release <tag>] [--from <file>]
   npx toolstile server upgrade [--edge | --release <tag>] [--from <file>]
   npx toolstile server uninstall
+  npx toolstile server reset-password <you@example.com> [--data-dir <path>]
   npx toolstile server <bootstrap|operator|backup|restore|init|version> ...
 
 start downloads toolstile-server, a single executable with its own database,
@@ -169,6 +170,13 @@ then prints an invitation link for it.
 
 upgrade refuses while the server is running (run stop first), backs up the
 instance and keeps the executable it replaces. uninstall keeps your data.
+
+reset-password sets a new password for an account that cannot sign in. Run
+stop first. It asks for the password in this terminal, signs out every browser
+and removes the account's recovery codes and other sign-in methods. Agents stay
+connected unless you choose to disconnect them. It needs a server version after
+0.5.0; server version shows yours.
+
 Other commands run toolstile-server directly; see its local operation guide:
 https://github.com/toolstile/toolstile/blob/main/docs/local-operation.md
 
