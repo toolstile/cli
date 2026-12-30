@@ -28,7 +28,8 @@ const PATTERNS: [RegExp, string][] = [
   [/-----BEGIN [A-Z ]*PRIVATE KEY-----/, "private key"],
   // Looks ahead for the other two parts once, before it looks for where the first one starts.
   [/(?<![\w-])(?=[\w-]+\.eyJ[\w-]{10,}\.[\w-]{10,})(?:[\w-]*?-)??(eyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10,})/, "JWT"],
-  [/\b[a-z][a-z0-9+.-]{0,40}:\/\/[^\s:/@]+:([^\s@/]{3,})@/i, "password in connection string"],
+  // The same, for what follows the scheme.
+  [/(?<![a-z0-9+.-])(?=[a-z0-9+.-]+:\/\/[^\s:/@]+:[^\s@/]{3,}@)[a-z0-9+.-]*?\b[a-z][a-z0-9+.-]*:\/\/[^\s:/@]+:([^\s@/]{3,})@/i, "password in connection string"],
 ];
 
 const ALL_PATTERNS = PATTERNS.map(([re, label]) => [new RegExp(re.source, `${re.flags}g`), label] as const);
@@ -40,6 +41,7 @@ const NOT_SECRET_KEY =
 const PLACEHOLDER =
   /^(<.*>|\{.*\}|\[.*\]|x{4,}|\*{3,}|\.{3,}|your[-_ ].*|change[-_ ]?me|todo|placeholder|example|redacted|none|null|undefined|true|false|test|secret|token)$/i;
 const FILLER = /x{8,}|\*{4,}|\.{3}|<[^<>]*>|\byour[-_]/i;
+const isFiller = (text: string) => PLACEHOLDER.test(text) || FILLER.test(text);
 
 export interface Hit { label: string; parts: string[]; }
 
@@ -222,7 +224,23 @@ function urlHit(url: string): Hit | null {
 }
 
 /** An email address, or plain words such as "reader" or "x-oauth-basic". A key hardly ever looks like this. */
-const PLAIN = /^(?:[^\s@:]+@[\w.-]+|(?:(?:^|[-._ ])(?:[A-Z]?[a-z]{1,15}|[A-Z]{1,15}))*)$/;
+const PLAIN = /^(?:[^\s@:]+@[\w-]+(?:\.[\w-]+)+|(?:(?:^|[-._ ])(?:[A-Z]?[a-z]{1,15}|[A-Z]{1,15}))*)$/;
+
+/** What cannot be a key beside a filler: an address, a number, and the names and dummies that services document. */
+const NOT_KEY = /^(?:[^\s@:]+@[\w-]+(?:\.[\w-]+)+|\d+|username|administrator|anything|x-oauth-(?:basic|token)|x-access-token|x-token-auth|(?:x-)?api[-_]?(?:token|key))$/i;
+const mayBeKey = (text: string) => text.length >= 8 && !isFiller(text) && !NOT_KEY.test(text) && !COMMON_WORD.test(text);
+
+/** The two sides of "user:password", or the pieces of a text whose sides cannot be told apart. */
+function sidesOf(pair: string): string[] {
+  const at = pair.indexOf(":");
+  return at === -1 ? pair.split(REF) : [pair.slice(0, at), pair.slice(at + 1)].map((side) => literals(side)[0]!);
+}
+
+/** Whether a Basic pair is only a template, such as "<user>:<password>" or "<user:password>". */
+function isTemplate(pair: string): boolean {
+  const sides = sidesOf(pair);
+  return /^(?:<[^<>]*>|\{[^{}]*\}|\[[^[\]]*\])$/.test(pair) || (sides.some((side) => PLACEHOLDER.test(side)) && sides.every((side) => side.length < 2 || PLACEHOLDER.test(side)));
+}
 
 /**
  * What to hide of the "user:password" in a Basic header. Only the password when it is clearly the secret. An API key can
@@ -233,8 +251,8 @@ function pairParts(pair: string): string[] {
   const [user, password] = [pair.slice(0, Math.max(at, 0)), pair.slice(at + 1)];
   const [name, secret] = [literals(user)[0]!, literals(password)[0]!];
   if (secret.length < 3) return partsOf(name.length < 3 ? pair : user);
-  const [plain, short] = [PLAIN.test(name), name.length < 8];
-  const real = secret.length >= 8 && !PLAIN.test(secret) && !/^\d+$/.test(secret);
+  const [plain, short] = [PLAIN.test(name) || isFiller(name), name.length < 8];
+  const real = secret.length >= 8 && !isFiller(secret) && !PLAIN.test(secret) && !/^\d+$/.test(secret);
   const parts = (real ? plain || short : plain && short) ? partsOf(password) : [...partsOf(user), ...partsOf(password)];
   return parts.length > 1 ? [pair, ...parts] : parts;
 }
@@ -274,9 +292,11 @@ export function findSecret(key: string, value: string): Hit | null {
     const secret = v.replace(/^[A-Za-z][\w-]*\s+/, "");
     const literal = literals(secret)[0]!;
     const userOnly = /^Basic\s+[^\s:]+:\0$/i.test(v); // a fixed user name with a referenced password
-    const quiet = userOnly || PLACEHOLDER.test(literal) || FILLER.test(literal) || /^(Bearer|Basic|token)$/i.test(literal) || (secret.includes(REF) && literal.length < 8);
     // Basic holds "user:password" when a command encodes it, and base64 when it is written out.
     const written = basic ? decodedPair(secret) : null;
+    // A filler on one side of a pair does not make the other side one.
+    const filler = isFiller(literal) && !(basic && sidesOf(secret).some(mayBeKey));
+    const quiet = userOnly || filler || (basic && isTemplate(written ?? secret)) || /^(Bearer|Basic|token)$/i.test(literal) || (secret.includes(REF) && literal.length < 8);
     const parts = written ? [secret, ...pairParts(written)] : basic ? pairParts(secret) : partsOf(secret);
     return merge([token, quiet ? null : { label: "authorization header", parts }, hidden]);
   }
