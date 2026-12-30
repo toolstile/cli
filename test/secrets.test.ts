@@ -160,6 +160,8 @@ describe("secrets in arguments, URLs and defaults", () => {
     ["an echoed key and a dummy password", `echo -n "${PAIR}"`, [PAIR, LITERAL, DUMMY]],
     ["a key of letters only and a dummy password", `echo -n allletterskey:${DUMMY}`, [`allletterskey:${DUMMY}`, "allletterskey", DUMMY]],
     ["a key and a default password", `printf '%s:%s' ${LITERAL} "\${API_PASSWORD:-${DUMMY}}"`, [PAIR, LITERAL, DUMMY]],
+    ["a key of letters only and a dummy number", "echo -n allletterskey:123", ["allletterskey:123", "allletterskey", "123"]],
+    ["a key of letters only and a long dummy number", "echo -n allletterskey:1234567890", ["allletterskey:1234567890", "allletterskey", "1234567890"]],
     ["two values that could both be the secret", `echo -n '${LITERAL}:0therValue77'`, [`${LITERAL}:0therValue77`, LITERAL, "0therValue77"]],
     ["a plain user name", `echo -n 'mcp-reader:${LITERAL}'`, [LITERAL]],
     ["a short user name", `echo -n 'user1:${LITERAL}'`, [LITERAL]],
@@ -172,21 +174,28 @@ describe("secrets in arguments, URLs and defaults", () => {
     const written = Buffer.from(pair).toString("base64");
     expect(findSecret("Authorization", `Basic ${written}`)?.parts).toEqual([written, ...parts]);
   });
+  it("hides a whole signed token, also when its first part holds the start of another", () => {
+    const part = (text: string) => Buffer.from(text).toString("base64url");
+    const token = `${part('{"alg":"HS256"}')}-${part('{"typ":"JWT"}')}.${part('{"sub":"1234567890"}')}.${"a1B2".repeat(8)}`;
+    for (const value of [token, `key=${token}`, `prod-${token}`]) expect(findSecret("X", value)?.parts).toEqual([token]);
+  });
+
   it.each<[string, (pair: string) => string]>([
     ["printf", (pair) => `$(printf '%s:%s' ${pair.split(":").join(" ")} | base64)`],
     ["echo", (pair) => `$(echo -n "${pair}" | base64)`],
     ["base64", (pair) => Buffer.from(pair).toString("base64")],
   ])("hides a key used as the user name and tells two keys with one dummy password apart: %s", (_name, encode) => {
     const home = homeDir();
-    const put2 = (first: string, second: string) => {
-      put(join(home, ".cursor", "mcp.json"), { mcpServers: { [`prod-${first}`]: { url: REMOTE, headers: { Authorization: `Basic ${encode(`${first}:${DUMMY}`)}` } } } }, 0o600);
-      put(join(home, ".gemini", "settings.json"), { mcpServers: { b: { url: `${REMOTE}/b`, headers: { Authorization: `Basic ${encode(`${second}:${DUMMY}`)}` } } } }, 0o600);
+    const rules = (first: string, second: string, dummy = DUMMY) => {
+      put(join(home, ".cursor", "mcp.json"), { mcpServers: { [`prod-${first}`]: { url: REMOTE, headers: { Authorization: `Basic ${encode(`${first}:${dummy}`)}` } } } }, 0o600);
+      put(join(home, ".gemini", "settings.json"), { mcpServers: { b: { url: `${REMOTE}/b`, headers: { Authorization: `Basic ${encode(`${second}:${dummy}`)}` } } } }, 0o600);
       const result = audit({ home, cwd: null, platform: "darwin", env: {} });
       expect(renderJson(result) + renderReport(result, home, style(false))).not.toContain(first);
       return result.findings.map((f) => f.rule);
     };
-    expect(put2(LITERAL, "othervalue77")).toEqual(["plaintext-secret", "plaintext-secret"]);
-    expect(put2(LITERAL, LITERAL)).toEqual(["plaintext-secret", "plaintext-secret", "copied-secret"]);
+    expect(rules("allletterskey", "otherletterskey", "123")).toEqual(["plaintext-secret", "plaintext-secret"]);
+    expect(rules(LITERAL, "othervalue77")).toEqual(["plaintext-secret", "plaintext-secret"]);
+    expect(rules(LITERAL, LITERAL)).toEqual(["plaintext-secret", "plaintext-secret", "copied-secret"]);
   });
 
   const auth = (value: string): Server => ({ url: REMOTE, headers: { Authorization: value } });
@@ -197,6 +206,8 @@ describe("secrets in arguments, URLs and defaults", () => {
     ["printed newlines", (n) => auth(`Basic $(echo 'a${"\n".repeat(n)}a' | base64)`)],
     ["scheme characters", (n) => env("a-".repeat(n / 2))],
     ["token starts", (n) => env("eyJ-".repeat(n / 4))],
+    ["token starts after a first part", (n) => env(`eyJaaaaaaaaaa.${"eyJ-".repeat(n / 4)}`)],
+    ["token starts before two parts", (n) => env(`${"-eyJa".repeat(n / 5)}.eyJaaaaaaaaaa.a`)],
     ["open angle brackets", (n) => env("<".repeat(n))],
     ["nested defaults", (n) => env("${A:-a".repeat(n / 7) + "}".repeat(n / 7))],
     ["a line break in a fragment", (n) => ({ url: `https://${"a".repeat(n)}#\nb` })],

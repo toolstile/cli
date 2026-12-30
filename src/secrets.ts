@@ -26,8 +26,8 @@ const PATTERNS: [RegExp, string][] = [
   [/\bATATT3[A-Za-z0-9_=-]{40,}/, "Atlassian API token"],
   [/\bshp(?:at|ca|pa|ss)_[a-fA-F0-9]{32}\b/, "Shopify token"],
   [/-----BEGIN [A-Z ]*PRIVATE KEY-----/, "private key"],
-  // The header stops where another one starts, so a run of them is not read again from each start.
-  [/\beyJ(?=[\w-]{10})\w*(?:-(?!eyJ[\w-]{10})\w*)*\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/, "JWT"],
+  // Looks ahead for the other two parts once, before it looks for where the first one starts.
+  [/(?<![\w-])(?=[\w-]+\.eyJ[\w-]{10,}\.[\w-]{10,})(?:[\w-]*?-)??(eyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10,})/, "JWT"],
   [/\b[a-z][a-z0-9+.-]{0,40}:\/\/[^\s:/@]+:([^\s@/]{3,})@/i, "password in connection string"],
 ];
 
@@ -234,7 +234,8 @@ function pairParts(pair: string): string[] {
   const [name, secret] = [literals(user)[0]!, literals(password)[0]!];
   if (secret.length < 3) return partsOf(name.length < 3 ? pair : user);
   const [plain, short] = [PLAIN.test(name), name.length < 8];
-  const parts = (PLAIN.test(secret) ? plain && short : plain || short) ? partsOf(password) : [...partsOf(user), ...partsOf(password)];
+  const real = secret.length >= 8 && !PLAIN.test(secret) && !/^\d+$/.test(secret);
+  const parts = (real ? plain || short : plain && short) ? partsOf(password) : [...partsOf(user), ...partsOf(password)];
   return parts.length > 1 ? [pair, ...parts] : parts;
 }
 
